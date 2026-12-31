@@ -1,82 +1,82 @@
 # VS Echo Caption — Performance & Quality Review
 
-วัดบน MacBook Pro M2 Pro (12 cores) · macOS · Rust native + Docker (Colima Linux arm64, 13 vCPU / 8 GB)
-ข้อมูลจาก benchmark จริง (`native/target/release/bench`), Playwright E2E กับ Chrome, และ `docker stats` — ยังไม่ได้วัดกับสตรีมจริงยาว ๆ หลายชั่วโมง
+Measured on a MacBook Pro M2 Pro (12 cores) · macOS · Rust native + Docker (Colima Linux arm64, 13 vCPU / 8 GB)
+Data from real benchmarks (`native/target/release/bench`), Playwright E2E with Chrome, and `docker stats` — not yet measured against long multi-hour live streams.
 
-## คะแนนรวม: **7.6 / 10** (สำหรับใช้งานส่วนตัว 1 คนบนเครื่องเดียว) · **4.5 / 10** ถ้ามองเป็น production multi-user
+## Overall score: **7.6 / 10** (single-user, single-machine personal use) · **4.5 / 10** as production multi-user
 
-| ด้าน | คะแนน | สรุปสั้น |
+| Area | Score | Summary |
 |---|---:|---|
-| ความเร็วประมวลผล ASR (throughput) | **8.5** | Rust native 2.7–3.8× realtime บน M2 Pro · WASM ~1.15× |
-| Latency ตอบสนอง (ซับสด + ประโยคจบ) | **8.0** | ซับสด ~1–1.5 วิหลังเริ่มพูด · ประโยคจบ ~0.1–0.2 วิหลัง commit (translate รวม) |
-| การใช้ทรัพยากร (CPU / RAM / ขนาด) | **8.5** | container idle 83 MB · ระหว่างสตรีม ~86 MB · CPU ~78% ของ 1 คอร์ · image 157 MB |
-| คุณภาพผลลัพธ์ (ASR + แปล) | **7.0** | โมเดล ja 43 MB ดีในเสียงชัด · แย่กับเพลง/เสียงทับซ้อน · Google Translate ดีแต่ไม่เป็นทางการ |
-| เสถียรภาพ / ทนทานต่อโหลด | **6.5** | ไม่มี backpressure คิวเสียง, WS หลุดต้องรีเฟรช, Google 429 ได้ |
-| Scalability / multi-user | **4.0** | ออกแบบ 1 เซสชันต่อ 1 เซิร์ฟเวอร์, ไม่มี auth, bind localhost |
-| ความปลอดภัย & ความเป็นส่วนตัว | **7.5** | เสียงอยู่บนเครื่อง, CSP เข้ม, textContent กัน XSS, non-root container · ข้อความส่ง Google |
-| คุณภาพโค้ด / บำรุงรักษา | **7.5** | Rust ชัดเจน zero-dep ฝั่ง Node, transport แยกดี · app.js ไฟล์เดียว ~950 บรรทัด |
-| Deploy / Portability | **7.5** | native + Docker multi-stage · ต้อง Chrome/Edge เดสก์ท็อป · Docker ต้อง rebuild เมื่อแก้ public |
-| UX / UI | **8.0** | ธีมใหม่, มิเตอร์เสียง, stepper, PiP, โหมดซับล้วน · ยังพึ่ง picker ของ Chrome และ embed ถูกจำกัด |
-| Testing | **7.0** | E2E ครอบคลุม ไทย/อังกฤษ, capture stub, Docker port-forward · ไม่มี unit test/CI/สตรีมจริงอัตโนมัติ |
+| ASR throughput | **8.5** | Rust native 2.7–3.8× realtime on M2 Pro · WASM ~1.15× |
+| Response latency (live + final sentences) | **8.0** | Live captions ~1–1.5 s after speech starts · final sentence ~0.1–0.2 s after commit (including translation) |
+| Resource usage (CPU / RAM / size) | **8.5** | Idle container 83 MB · during stream ~86 MB · CPU ~78% of 1 core · image 157 MB |
+| Output quality (ASR + translation) | **7.0** | 43 MB ja model is good on clear speech · weak on music/overlapping audio · Google Translate is good but unofficial |
+| Stability / load tolerance | **6.5** | No audio-queue backpressure, WS disconnect requires refresh, Google may return 429 |
+| Scalability / multi-user | **4.0** | Designed for 1 session per server, no auth, bound to localhost |
+| Security & privacy | **7.5** | Audio stays on-device, strict CSP, textContent prevents XSS, non-root container · text is sent to Google |
+| Code quality / maintainability | **7.5** | Clear Rust, zero-dep Node side, clean transport separation · single ~950-line app.js |
+| Deploy / Portability | **7.5** | Native + Docker multi-stage · requires desktop Chrome/Edge · Docker needs rebuild after editing public |
+| UX / UI | **8.0** | New theme, audio meter, stepper, PiP, subtitles-only mode · still relies on Chrome's picker and embeds are restricted |
+| Testing | **7.0** | E2E covers Thai/English, capture stub, Docker port-forward · no unit tests/CI/automated real-stream tests |
 
-## ตัวเลขที่วัดได้
+## Measured numbers
 
-### ASR throughput (decode time vs ความยาวเสียง — ยิ่งมากยิ่งเร็ว)
-| ไฟล์ทดสอบ | WASM 1 เธรด | Rust 1 เธรด | Rust 4 เธรด | Rust 6 เธรด |
+### ASR throughput (decode time vs audio length — higher is faster)
+| Test file | WASM 1 thread | Rust 1 thread | Rust 4 threads | Rust 6 threads |
 |---|---:|---:|---:|---:|
-| 18.3 วิ พูดต่อเนื่องไม่มีหยุด (worst case, ประโยคเดียวยาว) | ~1.15× (RTF 0.87) | 1.7× (RTF 0.59) | 2.3× | 2.5–2.7× (RTF 0.37) |
-| 19.9 วิ มีเว้นจังหวะ 5 ประโยค | ~1.0–1.2× | 2.2× | 3.5× | **3.8×** (RTF 0.26) |
-| 4.5 วิ ประโยคสั้น | — | — | 4.8× | 4.2× |
+| 18.3 s continuous speech, no pauses (worst case, one long sentence) | ~1.15× (RTF 0.87) | 1.7× (RTF 0.59) | 2.3× | 2.5–2.7× (RTF 0.37) |
+| 19.9 s with pauses, 5 sentences | ~1.0–1.2× | 2.2× | 3.5× | **3.8×** (RTF 0.26) |
+| 4.5 s short sentence | — | — | 4.8× | 4.2× |
 
-- 8 เธรดช้ากว่า 6 เธรด (3.2×) → การ cap ที่ 6 เธรด (P-cores) เหมาะแล้ว
-- WASM (Node V8 relaxed SIMD) 18.3 วิ ใช้เวลา 15.9 วิ · ฝั่ง Chrome: ดีเลย์ซับประโยคจบ 0.9–1.6 วิ เทียบกับ Rust **0.1–0.2 วิ**
+- 8 threads are slower than 6 threads (3.2×) → capping at 6 threads (P-cores) is the right choice
+- WASM (Node V8 relaxed SIMD) took 15.9 s for 18.3 s of audio · in Chrome: final-sentence subtitle delay 0.9–1.6 s vs Rust **0.1–0.2 s**
 
 ### Latency
-| ขั้นตอน | ค่า |
+| Stage | Value |
 |---|---|
-| Worklet chunk | 40 ms (25 ครั้ง/วินาที, upstream 64 KB/s) |
+| Worklet chunk | 40 ms (25 times/second, upstream 64 KB/s) |
 | tinyasr streaming chunk / partial re-decode | 320 ms |
-| แปลสด (partial) | throttle ≥800 ms/ครั้ง + เวลาแปล |
-| แปลประโยคจบ | ยิงทันทีที่ commit + เวลาแปล |
-| เวลาแปล (Rust, connection อุ่น) | 0.07–0.19 วิ (ตัวอย่าง 0.09, 0.10, 0.11, 0.19) · cache hit 0.004 วิ |
-| เวลาแปล (Node WASM เดิม) | 0.11–0.78 วิ |
-| โหลดโมเดล | Rust 160–290 ms · Docker 291 ms · WASM worker ~140 ms + โหลด 43 MB |
-| ซับสดขึ้นจอ (ไฟล์ทดสอบ) | ~1.0–1.3 วิหลังเริ่มเสียง |
-| ประโยคจบถึงซับไทย (finish) | ~0.1–0.2 วิ |
+| Live translation (partial) | throttle ≥800 ms per request + translation time |
+| Final sentence translation | fired immediately on commit + translation time |
+| Translation time (Rust, warm connection) | 0.07–0.19 s (samples 0.09, 0.10, 0.11, 0.19) · cache hit 0.004 s |
+| Translation time (legacy Node WASM) | 0.11–0.78 s |
+| Model load | Rust 160–290 ms · Docker 291 ms · WASM worker ~140 ms + 43 MB load |
+| Live caption on screen (test file) | ~1.0–1.3 s after audio starts |
+| Final sentence to Thai subtitle (finish) | ~0.1–0.2 s |
 
-### ทรัพยากร
-- **Docker container** (ตั้ง 4 เธรด): idle CPU 0% / RAM 82.9 MiB · ระหว่างไฟล์เสียงเรียลไทม์ CPU 77.7% ของ 1 คอร์ / RAM 85.6 MiB
-- **Native binary**: 2.5 MB · peak RSS ตอน benchmark: 204 MB (1 เธรด) – 327–383 MB (6 เธรด รวมช่วงโหลด/ decode)
-- **Image**: 157 MB (ส่วนใหญ่คือ Debian + โมเดล 43 MB) · build ครั้งแรก 87 วิ, incremental ~35–40 วิ
-- **Frontend**: index 10.5 KB + app.js 43 KB + style.css 23.5 KB — ไม่มี framework/lock file ฝั่ง Node เลย
-- **โมเดล**: ja.tzf 43.3 MB + silero_vad.onnx 2.2 MB
+### Resources
+- **Docker container** (4 threads configured): idle CPU 0% / RAM 82.9 MiB · during realtime audio playback CPU 77.7% of 1 core / RAM 85.6 MiB
+- **Native binary**: 2.5 MB · peak RSS during benchmark: 204 MB (1 thread) – 327–383 MB (6 threads, including load/decode)
+- **Image**: 157 MB (mostly Debian + the 43 MB model) · first build 87 s, incremental ~35–40 s
+- **Frontend**: index 10.5 KB + app.js 43 KB + style.css 23.5 KB — no framework or lock file on the Node side
+- **Models**: ja.tzf 43.3 MB + silero_vad.onnx 2.2 MB
 
-## ข้อดี (Pros)
-1. **Rust native เร็วกว่า WASM 2–3 เท่า** และดีเลย์ซับจบสั้นกว่ามาก (0.1–0.2 วิ vs 0.9–1.6 วิ)
-2. **แรมน้อยมาก** ต่อสตรีม (~86 MB ใน container) — เปิดคู่กับเกม/แท็บอื่นสบาย
-3. **Translation proxy ใน Rust** มี keep-alive pool + warm-up + cache 800 รายการ + แยก cache ตามภาษา (ไทย/อังกฤษ) → เวลาแปลสั้นและนิ่ง
-4. **ไม่ต้องใช้ dependency เยอะ**: Node zero-dep, Rust binary เดียว, frontend ไม่มี framework, โหลดหน้าเร็ว
-5. **ออกแบบ transport สะอาด**: WS กับ WASM worker ใช้ message shape เดียวกัน → สลับ fallback ได้
-6. **ความปลอดภัยพื้นฐานครบ**: CSP เข้ม, bind 127.0.0.1, DOM สร้างด้วย textContent ทุกจุด, container รัน non-root, vendored tinyasr ตรึง commit
-7. **Docker ใช้งานได้จริง**: multi-stage, image เล็ก, port-forward latency ไม่ต่างจาก native ในทางปฏิบัติ
+## Pros
+1. **Rust native is 2–3× faster than WASM** and final-sentence delay is much shorter (0.1–0.2 s vs 0.9–1.6 s)
+2. **Very low RAM** per stream (~86 MB in the container) — comfortable alongside games and other tabs
+3. **Translation proxy in Rust** has a keep-alive pool + warm-up + 800-entry cache + per-language cache (Thai/English) → fast, stable translation times
+4. **Few dependencies**: zero-dep Node, single Rust binary, no frontend framework, fast page load
+5. **Clean transport design**: WS and the WASM worker share the same message shapes → easy fallback switching
+6. **Solid baseline security**: strict CSP, bound to 127.0.0.1, DOM built with textContent everywhere, non-root container, vendored tinyasr pinned to a commit
+7. **Docker is practical**: multi-stage, small image, port-forward latency practically the same as native
 
-## ข้อเสีย / ความเสี่ยงด้าน performance
-1. **ไม่มี backpressure / drop-old-audio** — เบราว์เซอร์ส่งเสียงทุก 40 ms เข้าคิว `unbounded_channel` ถ้าเครื่องช้าหรือ CPU โดนแย่ง คิวจะโตเรื่อย ๆ ซับจะหน่วงมากขึ้นโดยไม่แจ้ง (mention: ต้องเพิ่ม bounded queue + drop + แสดง backlog)
-2. **ประโยคยาวไม่หยุด = แพงขึ้นเรื่อย ๆ** — tinyasr re-decode ประโยคเปิดทุก ~320 ms และเราส่งประโยคที่ยาวขึ้นไปแปลซ้ำทุก ≥800 ms; ควรจำกัดความยาวตอนแปล partial หรือบังคับ commit เมื่อเกิน N ตัวอักษร
-3. **Google Translate เป็น unofficial endpoint** — latency แปรผัน 0.07–0.8 วิ, เสี่ยง 429 (เคยเจอตอนใช้ rustls), timeout 9 วิ, retry แค่ 1 ครั้ง — ถ้าเน็ตช้า/โดนจำกัด ซับจบจะรอ
-4. **WASM fallback ช้า** — ~1.15× realtime บนเครื่องนี้ ถ้าเครื่องช้ากว่านี้จะตามเสียงไม่ทัน (ไม่มี adaptive drop)
-5. **1 session ต่อ 1 เซิร์ฟเวอร์** — เปิดหลายแท็บที่ส่งเสียงพร้อมกันจะแย่ง/รีเซ็ต session กัน, ไม่มี multi-user/auth (ตั้งใจให้เป็นเครื่องมือส่วนตัว)
-6. **WS หลุดแล้วต้องรีเฟรชหน้า** — ไม่มี auto-reconnect/backoff (ข้อความ error บอกให้รีเฟรช)
-7. **Docker: public/ ถูก COPY เข้า image** — แก้ UI ต้อง rebuild image ทุกครั้ง (ต่างจาก native ที่อ่านจากดิสก์) — ควร mount volume สำหรับ dev
-8. **ยังไม่มี metrics ในตัว** — ไม่มีตัวเลข backlog, translation ms, RTF โชว์ให้ผู้ใช้เห็น (มีแค่มิเตอร์เสียง)
-9. **ข้อจำกัดแพลตฟอร์ม** — แชร์เสียงแท็บต้อง Chrome/Edge เดสก์ท็อป; embed YouTube/Twitch บางกรณีถูกจำกัด; live partial แปลไม่นิ่งในช่วงสั้น (เช่น “凶器” ก่อนแก้เป็น “วันนี้อากาศดี”)
-10. **ผลทดสอบใช้เสียง TTS + ไฟล์ ไม่ใช่สตรีมจริงยาว ๆ** — ตัวเลข throughput ตัวจริงอาจต่างตามสำเนียง/เสียงรบกวน/ความยาวประโยค
+## Cons / performance risks
+1. **No backpressure / drop-old-audio** — the browser sends audio every 40 ms into an `unbounded_channel`; if the machine is slow or CPU is contended the queue grows and captions lag silently (note: add a bounded queue + drop + show backlog)
+2. **Long uninterrupted sentences get more expensive over time** — tinyasr re-decodes the open sentence every ~320 ms and we resend longer and longer text for translation every ≥800 ms; limit partial translation length or force a commit after N characters
+3. **Google Translate is an unofficial endpoint** — latency varies 0.07–0.8 s, risk of 429 (seen with rustls), 9 s timeout, only 1 retry — on a slow/rate-limited network final captions will wait
+4. **WASM fallback is slow** — ~1.15× realtime on this machine; on slower machines it cannot keep up with audio (no adaptive drop)
+5. **1 session per server** — multiple tabs sending audio at once compete/reset each other's session; no multi-user/auth (intentionally a personal tool)
+6. **WS disconnect requires a page refresh** — no auto-reconnect/backoff (error message tells the user to refresh)
+7. **Docker: public/ is COPY'd into the image** — editing the UI requires rebuilding the image every time (unlike native which reads from disk) — should mount a volume for dev
+8. **No built-in metrics** — no backlog, translation ms, or RTF shown to the user (only the audio meter)
+9. **Platform limitations** — tab audio capture needs desktop Chrome/Edge; YouTube/Twitch embeds are restricted in some cases; live partial translation is unstable on short fragments (e.g. “凶器” before being corrected to “the weather is nice today”)
+10. **Test results use TTS audio + files, not long real streams** — real throughput numbers may vary with accent/noise/sentence length
 
-## จุดที่ควรทำต่อ (เรียงตามผลตอบแทน)
-1. Bounded audio queue + drop-oldest + แสดง “backlog ms” เล็ก ๆ ข้างมิเตอร์เสียง
-2. จำกัดความยาว partial ที่ส่งแปล (เช่น 120 ตัวอักษรท้าย) + cache ตาม prefix
-3. Auto-reconnect WebSocket (backoff) แทนการให้ผู้ใช้รีเฟรช
-4. เพิ่ม fallback provider แปล (เช่น endpoint สำรอง/โมเดล local) และ backoff เมื่อเจอ 429
-5. Docker: mount `public/` เป็น volume ใน compose สำหรับ dev หรือแยก image assets
-6. เพิ่ม unit test ฝั่ง Rust (translate cache/parse, WS decoding) + Playwright เป็น CI + ทดสอบสตรีมจริง 30–60 นาที
-7. ถ้าจะใช้หลายคน: แยก session ต่อ connection, จำกัดจำนวน concurrent, ใส่ auth/token
+## Next steps (ordered by return on effort)
+1. Bounded audio queue + drop-oldest + show a small “backlog ms” next to the audio meter
+2. Limit the length of partial text sent for translation (e.g. the last 120 characters) + prefix-based cache
+3. Auto-reconnect WebSocket (backoff) instead of asking the user to refresh
+4. Add a fallback translation provider (e.g. backup endpoint/local model) and backoff on 429
+5. Docker: mount `public/` as a volume in compose for dev, or separate image assets
+6. Add Rust unit tests (translate cache/parse, WS decoding) + Playwright in CI + 30–60 minute real-stream tests
+7. For multi-user use: per-connection sessions, concurrency limits, auth/token

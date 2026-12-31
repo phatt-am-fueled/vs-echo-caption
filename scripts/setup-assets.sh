@@ -10,8 +10,8 @@ M="$ROOT/public/models"
 mkdir -p "$V" "$M"
 
 get() { # url dest
-  if [ -s "$2" ]; then echo "✓ มีอยู่แล้ว $(basename "$2")"; return 0; fi
-  echo "↓ กำลังดาวน์โหลด $(basename "$2") …"
+  if [ -s "$2" ]; then echo "✓ already present: $(basename "$2")"; return 0; fi
+  echo "↓ downloading $(basename "$2") …"
   curl -fsSL --retry 3 -o "$2.part" "$1"
   mv "$2.part" "$2"
 }
@@ -40,4 +40,4 @@ if [ ! -s "$M/tinylid.bin" ]; then
 fi
 
 echo ""
-echo "พร้อมแล้ว ✓  รัน: npm start   (หรือ ./start.sh) แล้วเปิด http://localhost:8787"
+echo "Ready ✓  Run: npm start   (or ./start.sh) then open http://localhost:8787"

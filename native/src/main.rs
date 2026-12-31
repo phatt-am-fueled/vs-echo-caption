@@ -850,26 +850,30 @@ fn vod_transcribe_blocking(
     };
     let entry = models.iter().copied().find(|m| m.has_lang(&lang))
         .ok_or((StatusCode::BAD_REQUEST, format!("No model available for language {lang}")))?;
-    let opts = Options { beam: beam.clamp(1, 16), ..Options::default() };
-    let mut session = Session::new(&entry.models, &lang, opts)
+    // Recorded audio: use the full-context Transcription pass (sentence pieces cut at pauses, accurate
+    // per-word timestamps, max 20 s per piece). The live streaming Session merges long stretches into a
+    // single commit, which made VOD subtitles drift away from the spoken audio.
+    let mut tr = tinyasr::Transcription::new(&entry.models, &lang, beam.clamp(1, 16))
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let mut segments: Vec<Value> = Vec::new();
-    let push_events = |evs: Vec<Event>, segments: &mut Vec<Value>| {
-        for ev in evs {
-            if let Event::Commit(ws) = ev {
-                let text = join_words(&ws);
-                if text.trim().is_empty() { continue; }
-                let st = ws.first().map(|w| w.start as f64).unwrap_or(0.0) + extract_start;
-                let en = ws.last().map(|w| w.end as f64).unwrap_or(0.0) + extract_start;
-                if en <= start - 0.05 || st >= end { continue; }
-                segments.push(json!({ "start": (st.max(0.0) * 1000.0).round() / 1000.0, "end": (en.max(0.0) * 1000.0).round() / 1000.0, "text": text }));
-            }
-        }
+    let push_words = |ws: Vec<Word>, segments: &mut Vec<Value>| {
+        let text = join_words(&ws);
+        if text.trim().is_empty() { return; }
+        let st = ws.first().map(|w| w.start as f64).unwrap_or(0.0) + extract_start;
+        let en = ws.last().map(|w| w.end as f64).unwrap_or(0.0) + extract_start;
+        if en <= start - 0.05 || st >= end { return; }
+        segments.push(json!({ "start": (st.max(0.0) * 1000.0).round() / 1000.0, "end": (en.max(0.0) * 1000.0).round() / 1000.0, "text": text }));
     };
-    for ch in pcm.chunks(640) {
-        push_events(session.push(ch), &mut segments);
+    for ch in pcm.chunks(16_000) {
+        tr.push(ch);
+        while let Some(ws) = tr.next() {
+            push_words(ws, &mut segments);
+        }
     }
-    push_events(session.finish(), &mut segments);
+    tr.finish();
+    while let Some(ws) = tr.next() {
+        push_words(ws, &mut segments);
+    }
     segments.sort_by(|a, b| a["start"].as_f64().unwrap_or(0.0).total_cmp(&b["start"].as_f64().unwrap_or(0.0)));
     Ok(json!({
         "segments": segments,
