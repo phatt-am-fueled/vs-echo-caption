@@ -1118,7 +1118,7 @@
     meterFill.style.width = '0%';
     meterDb.textContent = '—';
     meterState.className = 'meter-state';
-    meterState.textContent = listening ? 'Waiting for audio…' : 'Start captions to see the audio level';
+    meterState.textContent = listening ? 'Waiting for audio…' : '';
     const steps = $('steps').children;
     if (steps[2]) steps[2].classList.remove('warn');
   }
@@ -1440,14 +1440,10 @@
 
   function updateModeButtons() {
     $('pipBtn').textContent = pipWin ? 'Close floating' : 'Float';
-    $('topPipBtn').textContent = pipWin ? 'Close float' : 'Float';
     $('pipBtn').classList.toggle('on', !!pipWin);
-    $('topPipBtn').classList.toggle('on', !!pipWin);
     const vis = videoVisibleNow();
     $('theaterBtn').textContent = vis ? 'Subtitles only' : 'Show video';
-    $('topTheaterBtn').textContent = vis ? 'Subs only' : 'Show video';
     $('theaterBtn').classList.toggle('on', !vis);
-    $('topTheaterBtn').classList.toggle('on', !vis);
     updateFsLabels();
   }
 
@@ -1906,9 +1902,7 @@
     $('fsBtn2').addEventListener('click', toggleFullscreen);
     $('fsExitBtn').addEventListener('click', toggleFullscreen);
     $('pipBtn').addEventListener('click', togglePip);
-    $('topPipBtn').addEventListener('click', togglePip);
     $('theaterBtn').addEventListener('click', toggleVideo);
-    $('topTheaterBtn').addEventListener('click', toggleVideo);
     $('clearBtn').addEventListener('click', clearCaptions);
     $('copyBtn').addEventListener('click', copyAll);
     $('autoScrollBtn').addEventListener('click', toggleAutoScroll);
