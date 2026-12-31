@@ -25,7 +25,7 @@ Default ASR: [tinyasr](https://github.com/dkaraush/tinyasr) (Apache-2.0). Model-
 - **Live tab capture** — captures paid/free YouTube or Twitch audio from a browser tab (Chrome/Edge `getDisplayMedia`), with live preview translation, finalized sentence translation, bounded audio queue (10 s backpressure), and WebSocket auto-reconnect.
 - **Local VOD mode** — open a local video/audio file with translated captions, 3-minute rolling look-ahead pre-translation, and seek-aware queueing.
 - **Automatic quality modes** — video content uses high-accuracy mode (`beam 6`, more retries) with a live preview translation so captions appear quickly and after seeks, while finalized sentences are re-translated accurately; live streams use low-latency realtime mode.
-- **Subtitle tools** — draggable subtitle overlay (position saved), fullscreen, Picture-in-Picture floating subtitles, subtitle-only layout, adjustable size/opacity, transcript drawer, copy all.
+- **Subtitle tools** — single-line realtime subtitle overlay that follows the speech and disappears during silence, draggable position (saved), fullscreen, Picture-in-Picture floating subtitles, subtitle-only layout, adjustable size/opacity, transcript drawer, copy all.
 - **Model manager (UI)** — enable/disable models without restarting, upload local `.tzf`/`.tzf.gz` files, download missing models with one click, or delete model files.
 - **Rust native backend** — Rust/axum server over WebSocket for real-time ASR and local translation proxy.
 
