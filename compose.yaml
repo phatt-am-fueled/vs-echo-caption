@@ -10,6 +10,7 @@ services:
     environment:
       - TINYASR_THREADS=4        # tinyasr worker threads (tune to your CPU)
       # - TINYASR_BEAM=4
+      # - VS_VOD_AUDIO_FILTER=highpass=f=120,lowpass=f=5500   # default VOD audio filter; use "none" to disable
       # Translation provider (default: free Google Translate web endpoint)
       # - VS_TRANSLATOR=local    # Ollama / LM Studio (OpenAI-compatible)
       # - VS_LOCAL_URL=http://host.docker.internal:11434/v1
