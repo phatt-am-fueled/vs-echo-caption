@@ -248,7 +248,7 @@
       live = null; renderSubs(); renderTranscript(); return;
     }
     if (live) { live.ja = ja; live.settled = false; }
-    else live = { ja: ja, th: '', settled: false };
+    else live = { ja: ja, th: '', thFor: '', settled: false };
     renderSubs(); renderTranscript();
     maybeTranslateLive();
   }
@@ -334,9 +334,14 @@
     try {
       const th = await translate(src, target, ac.signal);
       if (live !== l || settings.to !== target) return;  // committed / cleared / language switched while translating
+      // Apply only if the translated text is still a prefix of the current partial. Results for an older /
+      // revised-away partial are dropped so they never flash on screen and get overwritten a moment later.
+      const nText = norm(text), nCur = norm(l.ja);
+      if (!nCur || !(nCur === nText || nCur.startsWith(nText))) return;
       l.th = th;
+      l.thFor = text;
       partialFailCount = 0; partialBackoffUntil = 0;
-      if (l.ja === text) { l.settled = true; noteTranslateOk(); }
+      if (nCur === nText) { l.settled = true; noteTranslateOk(); }
       renderSubs(); renderTranscript();
     } catch (e) {
       if (e && e.name === 'AbortError') return;
@@ -347,6 +352,9 @@
       }
     } finally {
       if (partialAbort === ac) partialAbort = null;
+      // Throttle the next live translation from when this one finished (not when it started): each preview
+      // translation stays on screen for at least PARTIAL_MIN_GAP, so fast back-to-back updates cannot flicker.
+      lastPartialAt = performance.now();
       // the sentence changed while we were translating: fetch the newer text
       if (live === l && settings.translate && l.ja !== text) maybeTranslateLive();
     }
@@ -368,7 +376,9 @@
     const prev = live;
     live = null;
     const item = { id: ++finalSeq, ja: ja, th: '', status: settings.translate ? 'pending' : 'off', at: Date.now(), carried: false, start: start, end: end };
-    if (prev && prev.th && norm(prev.ja) === norm(ja)) { item.th = prev.th; item.carried = true; }
+    // Keep showing the preview translation across the live -> final handoff (even if the final text differs
+    // slightly) so the caption never blanks or flashes back to the source while the final translation loads.
+    if (prev && prev.th) { item.th = prev.th; item.carried = true; }
     finals.push(item);
     history.push(item);
     if (history.length > 300) history.splice(0, history.length - 300);
@@ -463,8 +473,14 @@
   function buildSubRows(doc) {
     if (!voiceActive) return [];
     if (live) {
-      const row = subRow(doc, 'live', clipTail(live.th, 140), clipTail(live.ja, 90), !live.th);
-      if (row) return [row];
+      const thFor = live.thFor || '';
+      const valid = !!live.th && !!thFor && norm(live.ja).startsWith(norm(thFor));
+      if (valid || !settings.translate) {
+        const row = subRow(doc, 'live', clipTail(valid ? live.th : '', 140), clipTail(valid ? thFor : live.ja, 90), false);
+        if (row) return [row];
+      }
+      // While the translation for a new partial is loading: fall through to the last finalized caption (or
+      // stay empty) instead of flashing the untranslated source text in the main line.
     }
     const last = finals[finals.length - 1];
     if (last && Date.now() - last.at < FINAL_STALE_MS) {
