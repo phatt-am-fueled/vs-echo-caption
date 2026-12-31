@@ -486,6 +486,163 @@ fn cache_put(c: &mut TrCache, key: String, val: String) {
     }
 }
 
+/// Translation provider chosen at startup:
+///   VS_TRANSLATOR=google (default) — free Google Translate web endpoints
+///   VS_TRANSLATOR=local            — Ollama / LM Studio / any OpenAI-compatible chat server
+///                                    (VS_LOCAL_URL, VS_LOCAL_MODEL, optional VS_LOCAL_API_KEY)
+///   VS_TRANSLATOR=gemini           — Gemini API (GEMINI_API_KEY, VS_GEMINI_MODEL)
+#[derive(Clone)]
+struct TranslatorCfg {
+    kind: String,
+    local_url: String,
+    local_model: String,
+    local_key: Option<String>,
+    gemini_key: String,
+    gemini_model: String,
+}
+
+impl TranslatorCfg {
+    fn from_env() -> Self {
+        let raw = std::env::var("VS_TRANSLATOR").unwrap_or_else(|_| "google".to_string());
+        let kind = match raw.trim().to_ascii_lowercase().as_str() {
+            "local" | "ollama" | "lmstudio" | "openai" => "local",
+            "gemini" => "gemini",
+            _ => "google",
+        }
+        .to_string();
+        let local_url = std::env::var("VS_LOCAL_URL")
+            .or_else(|_| std::env::var("VS_OLLAMA_URL"))
+            .unwrap_or_else(|_| "http://127.0.0.1:11434/v1".to_string());
+        let local_model = std::env::var("VS_LOCAL_MODEL")
+            .or_else(|_| std::env::var("VS_OLLAMA_MODEL"))
+            .unwrap_or_else(|_| "qwen2.5:3b".to_string());
+        let local_key = std::env::var("VS_LOCAL_API_KEY").ok().filter(|s| !s.trim().is_empty());
+        let gemini_key = std::env::var("GEMINI_API_KEY")
+            .or_else(|_| std::env::var("VS_GEMINI_API_KEY"))
+            .unwrap_or_default();
+        let gemini_model = std::env::var("VS_GEMINI_MODEL").unwrap_or_else(|_| "gemini-2.5-flash".to_string());
+        Self { kind, local_url, local_model, local_key, gemini_key, gemini_model }
+    }
+
+    fn label(&self) -> String {
+        match self.kind.as_str() {
+            "local" => format!("local LLM ({}) at {}", self.local_model, self.local_url),
+            "gemini" => format!("gemini ({})", self.gemini_model),
+            _ => "google".to_string(),
+        }
+    }
+}
+
+fn lang_name(code: &str) -> String {
+    let base = code.split('-').next().unwrap_or(code).to_ascii_lowercase();
+    let name = match base.as_str() {
+        "auto" => "the detected source language",
+        "ja" => "Japanese", "en" => "English", "th" => "Thai", "zh" => "Chinese", "ko" => "Korean",
+        "es" => "Spanish", "fr" => "French", "de" => "German", "pt" => "Portuguese", "it" => "Italian",
+        "vi" => "Vietnamese", "id" => "Indonesian", "ru" => "Russian", "ar" => "Arabic", "hi" => "Hindi",
+        _ => return code.to_string(),
+    };
+    name.to_string()
+}
+
+fn llm_system_prompt(from: &str, to: &str) -> String {
+    if from == "auto" {
+        format!(
+            "You are a professional subtitle translator. Translate the user's text into {}. Detect the source language yourself. Output only the translation, with no quotes, notes or explanations.",
+            lang_name(to)
+        )
+    } else {
+        format!(
+            "You are a professional subtitle translator. Translate the user's text from {} to {}. Output only the translation, with no quotes, notes or explanations.",
+            lang_name(from),
+            lang_name(to)
+        )
+    }
+}
+
+// Local models sometimes wrap answers in reasoning tags or quotes; keep only the translated text.
+fn clean_llm_output(s: &str) -> String {
+    let mut t = s.trim().to_string();
+    let open_tag = concat!("<", "think>");
+    let close_tag = concat!("<", "/think>");
+    if let (Some(a), Some(b)) = (t.find(open_tag), t.find(close_tag)) {
+        if b > a {
+            t = t[b + close_tag.len()..].trim().to_string();
+        }
+    }
+    t.trim().trim_matches('"').trim().to_string()
+}
+
+async fn fetch_translation_local(http: &reqwest::Client, cfg: &TranslatorCfg, text: &str, from: &str, to: &str) -> Result<String, String> {
+    let base = cfg.local_url.trim_end_matches('/');
+    let url = if base.ends_with("/chat/completions") {
+        base.to_string()
+    } else {
+        format!("{base}/chat/completions")
+    };
+    let body = json!({
+        "model": cfg.local_model,
+        "stream": false,
+        "temperature": 0,
+        "messages": [
+            { "role": "system", "content": llm_system_prompt(from, to) },
+            { "role": "user", "content": text }
+        ]
+    });
+    let mut req = http.post(&url).timeout(Duration::from_secs(30)).json(&body);
+    if let Some(k) = &cfg.local_key {
+        req = req.bearer_auth(k);
+    }
+    let r = req.send().await.map_err(|e| format!("local LLM: {e}"))?;
+    if !r.status().is_success() {
+        return Err(format!("local LLM HTTP {}", r.status().as_u16()));
+    }
+    let v: Value = r.json().await.map_err(|e| format!("local LLM: {e}"))?;
+    let raw = v
+        .pointer("/choices/0/message/content")
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    let out = clean_llm_output(raw);
+    if out.is_empty() {
+        return Err("empty local LLM translation".to_string());
+    }
+    Ok(out)
+}
+
+async fn fetch_translation_gemini(http: &reqwest::Client, cfg: &TranslatorCfg, text: &str, from: &str, to: &str) -> Result<String, String> {
+    if cfg.gemini_key.trim().is_empty() {
+        return Err("gemini API key missing (set GEMINI_API_KEY)".to_string());
+    }
+    let model = cfg.gemini_model.trim();
+    let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent");
+    let prompt = format!("{}\n\n{}", llm_system_prompt(from, to), text);
+    let body = json!({
+        "contents": [{ "parts": [{ "text": prompt }] }],
+        "generationConfig": { "temperature": 0 }
+    });
+    let r = http
+        .post(&url)
+        .query(&[("key", cfg.gemini_key.trim())])
+        .timeout(Duration::from_secs(12))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("gemini: {e}"))?;
+    if !r.status().is_success() {
+        return Err(format!("gemini HTTP {}", r.status().as_u16()));
+    }
+    let v: Value = r.json().await.map_err(|e| format!("gemini: {e}"))?;
+    let raw = v
+        .pointer("/candidates/0/content/parts/0/text")
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    let out = clean_llm_output(raw);
+    if out.is_empty() {
+        return Err("empty gemini translation".to_string());
+    }
+    Ok(out)
+}
+
 async fn fetch_translation_primary(http: &reqwest::Client, text: &str, from: &str, to: &str) -> Result<String, String> {
     let r = http
         .get("https://translate.googleapis.com/translate_a/single")
@@ -565,7 +722,12 @@ fn force_fallback() -> bool {
 /// Primary endpoint first; on any failure (429, 5xx, timeout, empty) pause briefly and try the secondary
 /// Google web endpoint once, so one throttled primary call does not drop a subtitle line.
 /// (TINYASR_FORCE_FALLBACK=1 skips the primary, for testing the fallback path.)
-async fn fetch_translation(http: &reqwest::Client, text: &str, from: &str, to: &str) -> Result<String, String> {
+async fn fetch_translation(http: &reqwest::Client, tcfg: &TranslatorCfg, text: &str, from: &str, to: &str) -> Result<String, String> {
+    match tcfg.kind.as_str() {
+        "local" => return fetch_translation_local(http, tcfg, text, from, to).await,
+        "gemini" => return fetch_translation_gemini(http, tcfg, text, from, to).await,
+        _ => {}
+    }
     if force_fallback() {
         return fetch_translation_fallback(http, text, from, to).await;
     }
@@ -590,6 +752,7 @@ struct AppState {
     asr_tx: mpsc::UnboundedSender<AsrCmd>,
     bus: broadcast::Sender<String>,
     http: reqwest::Client,
+    translator: TranslatorCfg,
     cache: Arc<Mutex<TrCache>>,
     threads: usize,
     port: u16,
@@ -662,6 +825,7 @@ async fn config_handler(State(st): State<AppState>) -> Json<Value> {
         "lang": st.default_lang,
         "langs": langs,
         "auto": st.lid_model.is_some(),
+        "translator": st.translator.kind,
         "catalog": model_catalog_json(),
     }))
 }
@@ -723,7 +887,7 @@ async fn translate_handler(State(st): State<AppState>, Json(req): Json<TrReq>) -
             return Json(json!({ "text": hit, "from": from, "to": to, "cached": true })).into_response();
         }
     }
-    match fetch_translation(&st.http, &text, &from, &to).await {
+    match fetch_translation(&st.http, &st.translator, &text, &from, &to).await {
         Ok(out) => {
             let mut c = st.cache.lock().await;
             cache_put(&mut c, cache_key, out.clone());
@@ -1490,13 +1654,18 @@ async fn run(cfg: Config) -> Result<(), String> {
         .build()
         .map_err(|e| format!("Failed to create HTTP client: {e}"))?;
 
+    let translator = TranslatorCfg::from_env();
+    let translator_label = translator.label();
+
     // Warm up DNS/TLS/HTTP pool so the first real subtitle translation is not slower than the rest.
-    {
+    // Only for the Google web endpoint; local LLM / Gemini warm up on first use.
+    if translator.kind == "google" {
         let http_warm = http.clone();
+        let tcfg_warm = translator.clone();
         tokio::spawn(async move {
-            let _ = fetch_translation(&http_warm, "こんにちは", "ja", "th").await;
-            let _ = fetch_translation(&http_warm, "こんにちは", "ja", "en").await;
-            let _ = fetch_translation(&http_warm, "hello", "en", "th").await;
+            let _ = fetch_translation(&http_warm, &tcfg_warm, "こんにちは", "ja", "th").await;
+            let _ = fetch_translation(&http_warm, &tcfg_warm, "こんにちは", "ja", "en").await;
+            let _ = fetch_translation(&http_warm, &tcfg_warm, "hello", "en", "th").await;
         });
     }
 
@@ -1504,6 +1673,7 @@ async fn run(cfg: Config) -> Result<(), String> {
         asr_tx,
         bus,
         http,
+        translator,
         cache: Arc::new(Mutex::new(TrCache::default())),
         threads,
         port: cfg.port,
@@ -1547,6 +1717,7 @@ async fn run(cfg: Config) -> Result<(), String> {
     println!("  VS Echo Caption — live captions for YouTube / Twitch  (native Rust backend)");
     println!("  ▶ Open: {url}");
     println!("  tinyasr: Rust {threads} threads · beam {beam} · models loaded in {load_ms} ms · language {}", cfg.lang);
+    println!("  translator: {translator_label}");
     println!("  Requires Chrome or Edge (tab audio sharing) · Press Ctrl+C to stop the server");
     println!();
 

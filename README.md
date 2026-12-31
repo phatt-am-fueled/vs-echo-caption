@@ -27,7 +27,7 @@ Default ASR: [tinyasr](https://github.com/dkaraush/tinyasr) (Apache-2.0). Model-
 - **Automatic quality modes** — video content uses high-accuracy mode (`beam 6`, more retries) with a live preview translation so captions appear quickly and after seeks, while finalized sentences are re-translated accurately; live streams use low-latency realtime mode.
 - **Subtitle tools** — single-line realtime subtitle overlay that follows the speech and disappears during silence, draggable position (saved), fullscreen, Picture-in-Picture floating subtitles, subtitle-only layout, adjustable size/opacity, transcript drawer with time ranges per line (click a VOD line to seek), cached translations so seeking back never re-translates, copy all.
 - **Model manager (UI)** — enable/disable models without restarting, upload local `.tzf`/`.tzf.gz` files, download missing models with one click, or delete model files.
-- **Rust native backend** — Rust/axum server over WebSocket for real-time ASR and local translation proxy.
+- **Rust native backend** — Rust/axum server over WebSocket for real-time ASR (streaming partials with full-context second pass, beam 4) and a translation proxy. Pluggable translation provider: Google Translate (default), a local LLM via Ollama / LM Studio, or the Gemini API.
 
 ## Deploy with Docker Compose
 
@@ -59,13 +59,33 @@ The Docker image includes `ffmpeg` (needed for VOD). `./public` is mounted read-
 | Twitch VOD | Twitch VOD | High accuracy · beam 6 · live preview + final translation |
 | Local file | Local File | High accuracy · 3-minute rolling look-ahead VOD |
 
+## Translation providers
+
+The translator is selected with environment variables (default: Google Translate web endpoints):
+
+| Provider | Variables | Notes |
+|---|---|---|
+| Google Translate (default) | — | Free web endpoints, no key; can rate-limit |
+| Local LLM (Ollama / LM Studio) | `VS_TRANSLATOR=local`, `VS_LOCAL_URL`, `VS_LOCAL_MODEL`, optional `VS_LOCAL_API_KEY` | OpenAI-compatible `/chat/completions`; fully local, no quota. In Docker use `http://host.docker.internal:11434/v1` (Ollama) or `:1234/v1` (LM Studio) |
+| Gemini API | `VS_TRANSLATOR=gemini`, `GEMINI_API_KEY`, optional `VS_GEMINI_MODEL` (default `gemini-2.5-flash`) | Fast cloud translation |
+
+```yaml
+# compose.yaml — example: local Ollama on the host, model qwen2.5:3b
+environment:
+  - VS_TRANSLATOR=local
+  - VS_LOCAL_URL=http://host.docker.internal:11434/v1
+  - VS_LOCAL_MODEL=qwen2.5:3b
+```
+
+Live preview translations are debounced (`PARTIAL_MIN_GAP = 500 ms`) and only the open sentence is sent, so caption updates follow the speech without waiting for the sentence to finish.
+
 ## Models and data
 
 - Model files live in `public/models/` (`.tzf`, plus `silero_vad.onnx` and `tinylid.bin`); disabled state is saved in `public/models/.models-state.json`.
 - Upstream models are pinned to tinyasr commit `c2e03f26442ab2e4b9e14c3919a85eede2f86d84`.
 - Running `./scripts/setup-assets.sh` downloads the base assets (Japanese + English/Spanish/Italian/Portuguese models, VAD, tinylid, WASM runtime).
 - Uploaded VOD files are stored temporarily under the OS temp folder (`vs-echo-caption-vod/`).
-- Audio stays local on your machine. Recognized text is sent to Google Translate through the local proxy; disable **Auto-translate** to avoid that.
+- Audio stays local on your machine. Recognized text is sent to the selected translation provider (Google Translate by default, or your local LLM / Gemini configuration); disable **Auto-translate** to avoid that.
 
 ## Known limitations
 

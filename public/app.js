@@ -67,7 +67,7 @@
   const VOD_LOOKAHEAD = 180;     // pre-translate this many seconds ahead of the playhead
   const VOD_MIN_AHEAD = 36;      // when < 20% of the 3-min lookahead remains, extend the horizon
   const MAX_FINALS = 3;          // finalized sentences visible in the overlay at once
-  const PARTIAL_MIN_GAP = 800;   // min ms between live (partial) translation requests
+  const PARTIAL_MIN_GAP = 500;   // min ms between live (partial) translation updates (measured from completion)
   const MAX_PARTIAL_TRANSLATE = 160; // translate at most this many trailing chars of a long, still-open sentence
 
   // ---------- state ----------
