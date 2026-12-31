@@ -5,9 +5,16 @@ services:
     container_name: vs-echo-caption
     ports:
       - "127.0.0.1:8787:8787"   # this machine only; change to "8787:8787" to allow other devices on your LAN
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # lets the container reach an LLM running on the host (Ollama / LM Studio)
     environment:
       - TINYASR_THREADS=4        # tinyasr worker threads (tune to your CPU)
       # - TINYASR_BEAM=4
+      # Translation provider (default: free Google Translate web endpoint)
+      # - VS_TRANSLATOR=local    # Ollama / LM Studio (OpenAI-compatible)
+      # - VS_LOCAL_URL=http://host.docker.internal:11434/v1
+      # - VS_LOCAL_MODEL=qwen2.5:3b
+      # - VS_TRANSLATOR=gemini   # Gemini API: also set GEMINI_API_KEY and optionally VS_GEMINI_MODEL
     volumes:
       - ./public:/app/public:rw  # edit UI files live + upload/delete models from the web UI (public/models)
     restart: unless-stopped
