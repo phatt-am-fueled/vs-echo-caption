@@ -86,6 +86,7 @@
   let subOnly = false, narrowVideo = false;
   let drawerOpen = false, infoOpen = false;
   let fauxFsEl = null;             // CSS fullscreen fallback when the Fullscreen API is blocked (e.g. Brave)
+  let appFsActive = false;         // true while the app (stage / transcript) itself is in fullscreen
   let contentType = 'none';        // none | local-file | youtube-video | youtube-stream | twitch-video | twitch-stream
   let availableSourceLangs = [];   // languages with an enabled model currently loaded
   let autoAvailable = false;
@@ -1549,7 +1550,6 @@
   function updateFsLabels() {
     const fsEl = document.fullscreenElement;
     const on = !!fsEl || !!fauxFsEl;
-    $('fsBtn').textContent = on ? '⛶ Exit fullscreen' : '⛶ Fullscreen (F)';
     $('fsBtn2').textContent = on ? 'Exit fullscreen' : 'Fullscreen (F)';
     $('fsBtn2').classList.toggle('on', on);
     $('fsExitBtn').hidden = !(fsEl === transcriptCard || fauxFsEl === transcriptCard);
@@ -1630,6 +1630,7 @@
     if (!fauxFsEl) return;
     const el = fauxFsEl;
     fauxFsEl = null;
+    appFsActive = false;
     el.classList.remove('faux-fullscreen');
     document.body.classList.remove('faux-fs');
     updateFsLabels();
@@ -1639,6 +1640,7 @@
   function enterFauxFullscreen(target) {
     if (fauxFsEl) fauxFsEl.classList.remove('faux-fullscreen');
     fauxFsEl = target;
+    appFsActive = true;
     target.classList.add('faux-fullscreen');
     document.body.classList.add('faux-fs');
     setMsg('');
@@ -1647,10 +1649,30 @@
     requestAnimationFrame(() => { applySubPos(); requestAnimationFrame(applySubPos); });
   }
 
+  // Exiting fullscreen can restore a parent fullscreen element (e.g. an iframe opened fullscreen on top of
+  // the fullscreen stage), so keep exiting until nothing is fullscreen anymore.
+  function exitAllNativeFullscreen() {
+    let guard = 0;
+    const step = () => {
+      const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+      if (!fsEl || guard++ > 4) return;
+      try {
+        if (document.exitFullscreen) {
+          const p = document.exitFullscreen();
+          if (p && typeof p.then === 'function') p.then(step).catch(() => {});
+          else step();
+        } else if (document.webkitExitFullscreen) {
+          document.webkitExitFullscreen();
+          step();
+        }
+      } catch (e) {}
+    };
+    step();
+  }
+
   function toggleFullscreen() {
-    if (document.fullscreenElement) {
-      if (document.exitFullscreen) document.exitFullscreen().catch(() => {});
-      else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+    if (document.fullscreenElement || document.webkitFullscreenElement) {
+      exitAllNativeFullscreen();
       return;
     }
     if (fauxFsEl) { exitFauxFullscreen(); return; }
@@ -2038,7 +2060,6 @@
       if (e.key === 'Enter') { e.preventDefault(); loadSource(urlInput.value); }
     });
     capBtn.addEventListener('click', () => { if (listening) stopListening(); else startCapture(); });
-    $('fsBtn').addEventListener('click', toggleFullscreen);
     $('fsBtn2').addEventListener('click', toggleFullscreen);
     $('fsExitBtn').addEventListener('click', toggleFullscreen);
     $('pipBtn').addEventListener('click', togglePip);
@@ -2093,10 +2114,18 @@
     localVideo.addEventListener('ended', () => { if (vod && vod.active) updateVodAtPlayback(); });
     document.addEventListener('fullscreenchange', () => {
       const fsEl = document.fullscreenElement;
-      // A video embed (YouTube / Twitch player) can enter fullscreen by its own controls. That puts the
-      // iframe in the top layer ABOVE our subtitle overlay, so subtitles disappear. Immediately hand
-      // fullscreen over to the whole stage instead, keeping the overlay on top (native or CSS fallback).
-      if (fsEl && fsEl === frame && !fauxFsEl) {
+      // The embedded YouTube / Twitch player requested fullscreen with its own (bottom-right) button.
+      if (fsEl && fsEl === frame) {
+        if (appFsActive) {
+          // We were already fullscreen as the whole stage: pressing the player's own fullscreen button
+          // again means "exit fullscreen" — leave fullscreen instead of promoting back in.
+          appFsActive = false;
+          if (fauxFsEl) exitFauxFullscreen();
+          exitAllNativeFullscreen();
+          return;
+        }
+        // Windowed -> hand fullscreen over to the whole stage so subtitles stay on top of the player
+        // (native stage fullscreen, or the CSS fallback when native is unavailable).
         const promote = () => {
           if (!nativeFullscreenAllowed()) { enterFauxFullscreen(stage); return; }
           try {
@@ -2113,6 +2142,10 @@
         } catch (e) { promote(); }
         return;
       }
+      if (fsEl === stage) appFsActive = true;
+      // Keep the flag while the CSS fallback fullscreen is active (a trailing native fullscreenchange(null)
+      // fires after the iframe request is handed over to the CSS overlay).
+      else if (!fsEl && !fauxFsEl) appFsActive = false;
       document.body.classList.toggle('is-fullscreen', !!fsEl);
       updateFsLabels();
       requestAnimationFrame(() => { applySubPos(); requestAnimationFrame(applySubPos); });
@@ -2140,12 +2173,9 @@
       if (fauxFsEl) { e.preventDefault(); exitFauxFullscreen(); return; }
       // Exit native fullscreen explicitly as well: some browsers/environments deliver Esc to the page
       // instead of handling it in browser chrome, and calling exitFullscreen() is harmless otherwise.
-      if (document.fullscreenElement) {
+      if (document.fullscreenElement || document.webkitFullscreenElement) {
         e.preventDefault();
-        try {
-          if (document.exitFullscreen) document.exitFullscreen().catch(() => {});
-          else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
-        } catch (err) {}
+        exitAllNativeFullscreen();
       }
     }, true);
     if (narrowMq.addEventListener) narrowMq.addEventListener('change', () => applyLayout());
