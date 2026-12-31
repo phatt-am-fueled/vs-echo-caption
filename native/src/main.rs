@@ -184,6 +184,96 @@ fn join_words(ws: &[Word]) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Live-session self-test fixture: 2.0 s of Japanese speech ("こんにちは、ようこそ配信へ。"), 16 kHz mono s16le.
+/// Decoding it with a fresh session catches the rare degraded-process state (garbled text, ~2x word timestamps)
+/// before a capture starts.
+static SELFTEST_JA_S16: &[u8] = include_bytes!("selftest_ja.pcm");
+const SELFTEST_END_MIN: f32 = 1.0;
+const SELFTEST_END_MAX: f32 = 2.1;
+const SELFTEST_ELAPSED_MAX: f32 = 2.15;
+
+fn selftest_pcm() -> Vec<f32> {
+    SELFTEST_JA_S16
+        .chunks_exact(2)
+        .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+        .collect()
+}
+
+/// Strip whitespace and punctuation before comparing the self-test recognition text.
+fn selftest_norm(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_whitespace() && !"，、。．.!?！？…「」『』（）()・ー〜~,.".contains(*c))
+        .collect()
+}
+
+/// Validate the words of the self-test pass: expected text and sane timestamps (the degraded state doubled
+/// every word time, so a >2x end timestamp is the clearest signal).
+fn check_selftest_words(words: &[Word]) -> Result<(String, f32, f32), String> {
+    let (Some(first), Some(last)) = (words.first(), words.last()) else {
+        return Err("no committed words".to_string());
+    };
+    let text = join_words(words);
+    let norm = selftest_norm(&text);
+    if !norm.contains("こんにちは") || !norm.contains("ようこそ") {
+        return Err(format!("unexpected text {text:?}"));
+    }
+    for w in words {
+        if !w.start.is_finite() || !w.end.is_finite() || w.start < 0.0 || w.end < w.start || w.end > SELFTEST_ELAPSED_MAX + 0.05 {
+            return Err(format!("bad word timing {:.2}-{:.2}s for {:?}", w.start, w.end, w.text));
+        }
+    }
+    if last.end < SELFTEST_END_MIN || last.end > SELFTEST_END_MAX {
+        return Err(format!("last word ends at {:.2}s, expected {:.2}-{:.2}s", last.end, SELFTEST_END_MIN, SELFTEST_END_MAX));
+    }
+    Ok((text, first.start, last.end))
+}
+
+/// Run the embedded Japanese fixture through a fresh tinyasr session.
+fn run_selftest(models: &Models, beam: usize) -> Result<(String, f32, f32, u128), String> {
+    let t0 = Instant::now();
+    let pcm = selftest_pcm();
+    let opts = Options { beam: beam.clamp(1, 16), ..Options::default() };
+    let mut s = Session::new(models, "ja", opts).map_err(|e| format!("session: {e}"))?;
+    let mut words: Vec<Word> = Vec::new();
+    for chunk in pcm.chunks(640) {
+        for ev in s.push(chunk) {
+            if let Event::Commit(ws) = ev {
+                words.extend(ws);
+            }
+        }
+    }
+    for ev in s.finish() {
+        if let Event::Commit(ws) = ev {
+            words.extend(ws);
+        }
+    }
+    let (text, first, last) = check_selftest_words(&words)?;
+    Ok((text, first, last, t0.elapsed().as_millis()))
+}
+
+/// Guard a new capture session with the live self-test. When it fails, log and exit so Docker's restart
+/// policy brings up a clean process instead of streaming garbled captions until someone restarts it by hand.
+fn selftest_guard(entries: &[&'static ModelEntry], beam: usize, exit_on_fail: bool) -> bool {
+    let Some(entry) = entries.iter().copied().find(|e| e.has_lang("ja")) else {
+        return true;
+    };
+    match run_selftest(&entry.models, beam) {
+        Ok((text, first, last, ms)) => {
+            eprintln!("  ASR self-test ok ({ms} ms): {first:.2}-{last:.2}s {text}");
+            true
+        }
+        Err(e) => {
+            eprintln!("  ASR self-test FAILED: {e}");
+            if exit_on_fail {
+                eprintln!("  Exiting so the container restarts with a clean ASR process");
+                let _ = std::io::Write::flush(&mut std::io::stderr());
+                std::process::exit(1);
+            }
+            false
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct WordOut {
     text: String,
@@ -360,16 +450,19 @@ fn asr_loop(
                     };
                     let snapshot = registry_snapshot(&models);
                     match snapshot.iter().copied().find(|m| m.has_lang(&requested)) {
-                        Some(entry) => match Session::new(&entry.models, &requested, opts) {
-                            Ok(s) => {
-                                let l = s.lang().to_string();
-                                session = Some(s);
-                                let _ = bus.send(json!({ "type": "started", "lang": l }).to_string());
+                        Some(entry) => {
+                            selftest_guard(&snapshot, session_beam, true);
+                            match Session::new(&entry.models, &requested, opts) {
+                                Ok(s) => {
+                                    let l = s.lang().to_string();
+                                    session = Some(s);
+                                    let _ = bus.send(json!({ "type": "started", "lang": l }).to_string());
+                                }
+                                Err(e) => {
+                                    let _ = bus.send(json!({ "type": "error", "text": e }).to_string());
+                                }
                             }
-                            Err(e) => {
-                                let _ = bus.send(json!({ "type": "error", "text": e }).to_string());
-                            }
-                        },
+                        }
                         None => {
                             let available: Vec<&str> = snapshot.iter().flat_map(|m| m.langs.iter().map(|s| s.as_str())).collect();
                             let _ = bus.send(json!({ "type": "error", "text": format!("No model for language {requested} (available: {})", available.join(", ")) }).to_string());
@@ -399,22 +492,25 @@ fn asr_loop(
                                         ..Options::default()
                                     };
                                     match snapshot.iter().copied().find(|m| m.has_lang(&det)) {
-                                        Some(entry) => match Session::new(&entry.models, &det, opts) {
-                                            Ok(mut s) => {
-                                                let l = s.lang().to_string();
-                                                let _ = bus.send(json!({ "type": "started", "lang": l, "detected": true, "prob": prob }).to_string());
-                                                let evs = s.push(&auto_buf);
-                                                send_events(&bus, &evs, false);
-                                                session = Some(s);
-                                                auto_mode = false;
-                                                auto_buf.clear();
+                                        Some(entry) => {
+                                            selftest_guard(&snapshot, auto_beam, true);
+                                            match Session::new(&entry.models, &det, opts) {
+                                                Ok(mut s) => {
+                                                    let l = s.lang().to_string();
+                                                    let _ = bus.send(json!({ "type": "started", "lang": l, "detected": true, "prob": prob }).to_string());
+                                                    let evs = s.push(&auto_buf);
+                                                    send_events(&bus, &evs, false);
+                                                    session = Some(s);
+                                                    auto_mode = false;
+                                                    auto_buf.clear();
+                                                }
+                                                Err(e) => {
+                                                    auto_mode = false;
+                                                    auto_buf.clear();
+                                                    let _ = bus.send(json!({ "type": "error", "text": e }).to_string());
+                                                }
                                             }
-                                            Err(e) => {
-                                                auto_mode = false;
-                                                auto_buf.clear();
-                                                let _ = bus.send(json!({ "type": "error", "text": e }).to_string());
-                                            }
-                                        },
+                                        }
                                         None => {
                                             auto_mode = false;
                                             auto_buf.clear();
@@ -719,8 +815,9 @@ fn force_fallback() -> bool {
     *F.get_or_init(|| matches!(std::env::var("TINYASR_FORCE_FALLBACK").as_deref(), Ok("1") | Ok("true")))
 }
 
-/// Primary endpoint first; on any failure (429, 5xx, timeout, empty) pause briefly and try the secondary
-/// Google web endpoint once, so one throttled primary call does not drop a subtitle line.
+/// Primary endpoint first; on any failure (429, 5xx, timeout, empty) retry it once, then try the secondary
+/// Google web endpoint (also retried once), so one throttled call does not drop a subtitle line. The whole
+/// attempt is bounded so a dead network cannot hold the request handler open indefinitely.
 /// (TINYASR_FORCE_FALLBACK=1 skips the primary, for testing the fallback path.)
 async fn fetch_translation(http: &reqwest::Client, tcfg: &TranslatorCfg, text: &str, from: &str, to: &str) -> Result<String, String> {
     match tcfg.kind.as_str() {
@@ -728,18 +825,43 @@ async fn fetch_translation(http: &reqwest::Client, tcfg: &TranslatorCfg, text: &
         "gemini" => return fetch_translation_gemini(http, tcfg, text, from, to).await,
         _ => {}
     }
-    if force_fallback() {
-        return fetch_translation_fallback(http, text, from, to).await;
-    }
-    match fetch_translation_primary(http, text, from, to).await {
-        Ok(out) => Ok(out),
-        Err(primary_err) => {
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            match fetch_translation_fallback(http, text, from, to).await {
-                Ok(out) => Ok(out),
-                Err(fb_err) => Err(format!("{primary_err}; fallback: {fb_err}")),
+    let force_fb = force_fallback();
+    let work = async {
+        let mut primary_err = String::new();
+        if !force_fb {
+            for attempt in 0..2 {
+                match fetch_translation_primary(http, text, from, to).await {
+                    Ok(out) => return Ok(out),
+                    Err(e) => {
+                        primary_err = e;
+                        if attempt == 0 {
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                        }
+                    }
+                }
             }
         }
+        let mut fb_err = String::new();
+        for attempt in 0..2 {
+            match fetch_translation_fallback(http, text, from, to).await {
+                Ok(out) => return Ok(out),
+                Err(e) => {
+                    fb_err = e;
+                    if attempt == 0 {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                }
+            }
+        }
+        if force_fb {
+            Err(fb_err)
+        } else {
+            Err(format!("{primary_err}; fallback: {fb_err}"))
+        }
+    };
+    match tokio::time::timeout(Duration::from_secs(12), work).await {
+        Ok(r) => r,
+        Err(_) => Err("translate timeout after retries".to_string()),
     }
 }
 
@@ -2312,6 +2434,8 @@ async fn run(cfg: Config) -> Result<(), String> {
     let load_ms = t0.elapsed().as_millis() as u64;
     let registry: ModelRegistry = Arc::new(RwLock::new(entries));
     let _ = &langs;
+    // Boot-time self-test: log only (a broken model must not cause a restart loop); per-capture checks exit on failure.
+    selftest_guard(&registry_snapshot(&registry), cfg.beam, false);
 
     let (asr_tx, asr_rx) = mpsc::unbounded_channel::<AsrCmd>();
     let (bus, _) = broadcast::channel::<String>(1024);
@@ -2575,5 +2699,20 @@ mod tests {
         assert!(is_latin_only_hallucination("Who talked about?"));
         assert!(!is_latin_only_hallucination("YouTubeを見る"));
         assert!(!is_latin_only_hallucination("YouTube"));
+    }
+
+    #[test]
+    fn selftest_accepts_good_decode_and_rejects_degraded_state() {
+        let w = |t: &str, s: f32, e: f32| Word { text: t.to_string(), start: s, end: e, join: false };
+        let good = vec![w("こんにちは、", 0.12, 0.8), w("ようこそ配信へ。", 0.8, 1.68)];
+        assert!(check_selftest_words(&good).is_ok());
+        // Doubled word timestamps (the degraded-process state seen until a container restart).
+        let doubled = vec![w("こんにちは、", 0.24, 1.6), w("ようこそ配信へ。", 1.6, 3.36)];
+        assert!(check_selftest_words(&doubled).is_err());
+        // Garbled text with plausible timing.
+        let garbled = vec![w("健康で根茶の", 0.1, 1.2), w("安心を。", 1.2, 1.8)];
+        assert!(check_selftest_words(&garbled).is_err());
+        assert!(check_selftest_words(&[]).is_err());
+        assert_eq!(selftest_pcm().len(), 2 * 16000);
     }
 }

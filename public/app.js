@@ -394,11 +394,14 @@
     try {
       const th = await translate(item.ja, target);
       if (settings.to !== target) return; // language switched while translating; old-language captions were cleared
-      item.th = th; item.status = 'done'; item.carried = false; item.at = Date.now();
+      // Keep the carried preview translation when the finalized sentence only differs by punctuation, so the
+      // caption does not change (e.g. a lone " ." appended) a moment after the handoff.
+      if (!(item.carried && item.th && norm(th) === norm(item.th))) item.th = th;
+      item.status = 'done'; item.carried = false; item.at = Date.now();
       noteTranslateOk();
     } catch (e) {
       if (settings.to !== target) return;
-      if (attempt < (isHighQualityMode() ? 2 : 1)) {
+      if (attempt < 2) {
         setTimeout(() => translateFinal(item, attempt + 1), 700 * (attempt + 1));
         return;
       }
@@ -474,10 +477,14 @@
   function buildSubRows(doc) {
     if (!voiceActive) return [];
     if (live) {
-      const thFor = live.thFor || '';
-      const valid = !!live.th && !!thFor && norm(live.ja).startsWith(norm(thFor));
-      if (valid || !settings.translate) {
-        const row = subRow(doc, 'live', clipTail(valid ? live.th : '', 140), clipTail(valid ? thFor : live.ja, 90), false);
+      // Keep the last translated preview on screen while the open sentence is revised (partials correct
+      // themselves word by word) until the next translation arrives: dropping it on every revision made the
+      // overlay flash back to the previous finalized line or blank for a moment.
+      if (live.th && live.thFor) {
+        const row = subRow(doc, 'live', clipTail(live.th, 140), clipTail(live.thFor, 90), false);
+        if (row) return [row];
+      } else if (!settings.translate) {
+        const row = subRow(doc, 'live', '', clipTail(live.ja, 90), false);
         if (row) return [row];
       }
       // While the translation for a new partial is loading: fall through to the last finalized caption (or
