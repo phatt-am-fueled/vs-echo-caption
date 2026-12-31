@@ -561,3 +561,15 @@ body.vod-mode .subs { padding-bottom: 62px; }
 .model-dl-btn:hover:not(:disabled) { background: rgba(239, 68, 68, .34); border-color: rgba(255, 143, 163, .85); }
 .model-dl-btn:disabled { opacity: .55; cursor: wait; }
 select.missing-model { border-color: rgba(255, 143, 163, .75) !important; box-shadow: 0 0 0 2px rgba(239, 68, 68, .14); }
+
+/* ---------- clear button inside the URL field ---------- */
+.input-wrap #url { padding-right: 32px; }
+.url-clear {
+  position: absolute; right: 2px; top: 50%; transform: translateY(-50%);
+  width: 28px; height: 28px; display: grid; place-items: center;
+  border: 0; border-radius: 50%; background: transparent; color: var(--faint);
+  font: inherit; font-size: 18px; line-height: 1; cursor: pointer;
+  transition: background .15s, color .15s;
+}
+.url-clear:hover { background: rgba(255, 255, 255, .12); color: #fff; }
+.url-clear:focus-visible { outline: 2px solid #ffe08a; outline-offset: 2px; }

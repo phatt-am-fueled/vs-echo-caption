@@ -47,7 +47,7 @@
   const capBtn = $('capBtn'), capText = $('capText'), hint = $('hint'), msg = $('msg');
   const asrPill = $('asrPill'), asrText = $('asrText');
   const trList = $('trList'), trCount = $('trCount'), transcriptCard = $('transcriptCard');
-  const urlInput = $('url'), urlError = $('urlError'), siteLink = $('siteLink');
+  const urlInput = $('url'), urlError = $('urlError'), siteLink = $('siteLink'), clearUrlBtn = $('clearUrlBtn');
   const optTranslate = $('optTranslate'), optShowJa = $('optShowJa'), optSize = $('optSize'), sizeVal = $('sizeVal'), optFrom = $('optFrom'), optTo = $('optTo');
   const optBg = $('optBg'), bgVal = $('bgVal');
   const detectedLang = $('detectedLang'), vodFileIn = $('vodFileIn'), vodStatus = $('vodStatus');
@@ -1347,6 +1347,19 @@
     return 'https://www.twitch.tv/videos/' + src.id;
   }
 
+  function updateUrlClear() {
+    if (clearUrlBtn) clearUrlBtn.hidden = !urlInput.value;
+  }
+
+  function clearUrlField() {
+    urlInput.value = '';
+    urlError.hidden = true;
+    urlError.textContent = '';
+    try { localStorage.removeItem('tas.url'); } catch (e) {}
+    updateUrlClear();
+    urlInput.focus();
+  }
+
   function loadSource(raw, opts) {
     if (vod && vod.active) stopVod(true);
     const src = parseSource(raw);
@@ -1367,6 +1380,7 @@
       urlInput.value = raw.trim();
       try { localStorage.setItem('tas.url', raw.trim()); } catch (e) {}
     }
+    updateUrlClear();
     return true;
   }
 
@@ -1861,6 +1875,8 @@
 
   function bindUI() {
     $('openBtn').addEventListener('click', () => loadSource(urlInput.value));
+    urlInput.addEventListener('input', updateUrlClear);
+    clearUrlBtn.addEventListener('click', clearUrlField);
     urlInput.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') { e.preventDefault(); loadSource(urlInput.value); }
     });
@@ -1959,6 +1975,7 @@
     const last = localStorage.getItem('tas.url');
     if (last) { urlInput.value = last; loadSource(last, { remember: false }); }
   } catch (e) {}
+  updateUrlClear();
   applyLayout();
   if (subOnly) setDrawerOpen(true);
   updateControls();
