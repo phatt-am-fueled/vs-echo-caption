@@ -1005,6 +1005,26 @@ fn split_sentence_parts(text: &str) -> Vec<String> {
     out
 }
 
+fn is_hiragana(c: char) -> bool { ('\u{3040}'..='\u{309F}').contains(&c) }
+fn is_katakana(c: char) -> bool { ('\u{30A0}'..='\u{30FF}').contains(&c) }
+fn is_kanjiish(c: char) -> bool { ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3400}'..='\u{4DBF}').contains(&c) }
+
+// Cost of breaking a caption between chars[i] and chars[i+1]: lower is a more natural word boundary.
+fn break_cost(chars: &[char], i: usize) -> f64 {
+    if i + 1 >= chars.len() { return 0.0; }
+    let (a, b) = (chars[i], chars[i + 1]);
+    if matches!(a, '、' | '，' | ',' | '；' | ';' | '：' | ':' | '。' | '！' | '？' | '!' | '?' | '…') { return 0.0; }
+    if a.is_whitespace() || b.is_whitespace() { return 0.0; }
+    if a == 'ー' || b == 'ー' { return 40.0; }
+    if is_hiragana(a) && (is_katakana(b) || is_kanjiish(b) || b.is_ascii_alphanumeric()) { return 1.0; }
+    if is_kanjiish(a) && (is_kanjiish(b) || is_katakana(b) || b.is_ascii_alphanumeric()) { return 2.0; }
+    if is_hiragana(a) && is_hiragana(b) { return 12.0; }
+    if is_kanjiish(a) && is_hiragana(b) { return 20.0; }
+    if is_katakana(a) && is_katakana(b) { return 25.0; }
+    if is_hiragana(a) || is_katakana(a) { return 8.0; }
+    10.0
+}
+
 fn split_long_caption(part: &str) -> Vec<String> {
     if caption_visible_len(part) <= VOD_MAX_CAPTION_CHARS { return vec![part.to_string()]; }
     // 1) break at commas / semicolons / colons
@@ -1027,12 +1047,21 @@ fn split_long_caption(part: &str) -> Vec<String> {
         let chars: Vec<char> = p.chars().collect();
         let mut start = 0;
         while start < chars.len() {
-            let mut end = (start + VOD_MAX_CAPTION_CHARS).min(chars.len());
+            let limit = (start + VOD_MAX_CAPTION_CHARS).min(chars.len());
+            let mut end = limit;
             if end < chars.len() {
-                let half = start + VOD_MAX_CAPTION_CHARS / 2;
-                if let Some(pos) = (half..end).rev().find(|&k| chars[k].is_whitespace()) {
-                    end = pos + 1;
+                // Prefer a word boundary close to the cap instead of cutting at an arbitrary character.
+                let lo = start + (VOD_MAX_CAPTION_CHARS * 2) / 3;
+                let mut best: Option<usize> = None;
+                let mut best_score = f64::INFINITY;
+                for i in lo..limit {
+                    let score = break_cost(&chars, i) * 1.5 + (limit - (i + 1)) as f64 * 0.2;
+                    if score < best_score {
+                        best_score = score;
+                        best = Some(i + 1);
+                    }
                 }
+                if let Some(b) = best { end = b; }
             }
             let seg: String = chars[start..end].iter().collect();
             let s = seg.trim();
@@ -1078,29 +1107,17 @@ fn split_text_in_two(part: &str) -> (String, String) {
     let mid = n / 2;
     let lo = (n / 4).max(1);
     let hi = ((3 * n) / 4).min(n - 1);
+    // Pick the most natural break near the middle: punctuation/space first, then a word boundary
+    // (e.g. kana -> katakana/kanji), penalising splits inside okurigana or katakana words.
     let mut cut = mid;
-    let mut found = false;
-    for i in (lo..hi).rev() {
-        if matches!(chars[i], '、' | '，' | ',' | ' ' | '；' | ';' | '：' | ':' | '。' | '！' | '？' | '!' | '?') {
-            cut = i + 1;
-            found = true;
-            break;
+    let mut best_score = f64::INFINITY;
+    for i in lo..hi {
+        let cand = i + 1;
+        let score = break_cost(&chars, i) * 2.0 + (cand as isize - mid as isize).abs() as f64;
+        if score < best_score {
+            best_score = score;
+            cut = cand;
         }
-    }
-    if !found {
-        // No punctuation near the middle: prefer a break after a hiragana character (Japanese particles /
-        // okurigana endings) instead of cutting inside a kanji compound; fall back to the midpoint.
-        let mut best: Option<usize> = None;
-        for i in lo..hi {
-            let c = chars[i];
-            if ('\u{3040}'..='\u{309F}').contains(&c) {
-                let cand = i + 1;
-                if best.map_or(true, |b| (cand as isize - mid as isize).abs() < (b as isize - mid as isize).abs()) {
-                    best = Some(cand);
-                }
-            }
-        }
-        if let Some(c) = best { cut = c; }
     }
     let a: String = chars[..cut].iter().collect();
     let b: String = chars[cut..].iter().collect();
@@ -1153,10 +1170,12 @@ fn snap_to_pause(env: &[f32], t_est: f64, lo_t: f64, hi_t: f64, extract_start: f
     t.clamp(lo_t, hi_t)
 }
 
+const DEFAULT_VOD_AUDIO_FILTER: &str = "highpass=f=120,lowpass=f=5500";
 const VOD_VAD_PAUSE_MERGE: f64 = 0.30; // speech spans closer than this are one utterance
 const VOD_VAD_WINDOW_GAP: f64 = 0.80;  // pack utterances into a window across pauses up to this
 const VOD_VAD_WINDOW_MAX: f64 = 10.0;  // target max window length (seconds)
 const VOD_VAD_WINDOW_PAD: f64 = 0.08;  // extra audio before/after a window
+const VOD_VAD_ALT_PREROLL: f64 = 0.8; // second decode of a weak window uses a shorter pre-roll (different boundary)
 
 fn silero_speech_spans(vad: &tinyasr::Vad, pcm: &[f32], base_t: f64, start: f64, end: f64) -> Vec<(f64, f64)> {
     const CH: usize = 512; // silero_vad.onnx takes 512 samples (32 ms) at a time
@@ -1214,6 +1233,15 @@ fn vad_speech_windows(spans: &[(f64, f64)], pause_merge: f64, gap_max: f64, max_
         windows.push((a, b));
     }
     windows
+}
+
+// A window whose captions cover too little of its speech duration is decoded a second time with a
+// different pre-roll boundary; the alternate decode often recovers phrases the first one missed.
+fn window_needs_second_pass(captions: &[(f64, f64, String)], a: f64, b: f64) -> bool {
+    let dur = (b - a).max(0.1);
+    let cap_time = interval_union_len(captions.iter().map(|(s, e, _)| ((*s).max(a), (*e).min(b))).filter(|(s, e)| e > s).collect());
+    let chars: usize = captions.iter().map(|(_, _, t)| caption_visible_len(t)).sum();
+    cap_time < 0.40 * dur || (chars as f64) < 2.0 * dur
 }
 
 // Final caption list over a whole chunk: resolve overlaps introduced by window edges, cap each caption's
@@ -1298,6 +1326,20 @@ fn finalize_vod_captions(mut captions: Vec<(f64, f64, String)>) -> Vec<(f64, f64
         if e > s + 0.01 { out.push((s, e, t)); }
     }
     out
+}
+
+fn parse_vod_audio_filter(raw: &str) -> Option<String> {
+    let f = raw.trim();
+    if f.is_empty() || f.eq_ignore_ascii_case("none") || f.eq_ignore_ascii_case("off") {
+        None
+    } else {
+        Some(f.to_string())
+    }
+}
+
+fn vod_audio_filter() -> Option<String> {
+    let raw = std::env::var("VS_VOD_AUDIO_FILTER").unwrap_or_else(|_| DEFAULT_VOD_AUDIO_FILTER.to_string());
+    parse_vod_audio_filter(&raw)
 }
 
 fn is_match_char(c: char) -> bool {
@@ -1428,6 +1470,63 @@ fn trim_dup_prefix(prev: &str, cur: &str) -> String {
     cur.to_string()
 }
 
+fn boundary_is_mid_word(prev: &str, next: &str) -> bool {
+    let a = prev.trim_end().chars().last();
+    let b = next.trim_start().chars().next();
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            if matches!(a, '、' | '。' | '，' | ',' | '!' | '?' | '！' | '？' | '…' | '」' | '』' | '）' | ')') { return false; }
+            if a.is_whitespace() || b.is_whitespace() { return false; }
+            (is_hiragana(a) && is_hiragana(b))
+                || (is_kanjiish(a) && is_hiragana(b))
+                || (is_katakana(a) && is_katakana(b))
+                || (a.is_ascii_alphanumeric() && b.is_ascii_alphanumeric())
+        }
+        _ => false,
+    }
+}
+
+// Adjacent captions from different windows can split inside a word ("相も変わら" + "ずシークレット...").
+// Merge them when they fit the caption limits, otherwise move the boundary to a natural word break.
+fn repair_word_splits(caps: &mut Vec<(f64, f64, String)>) {
+    let mut i = 0usize;
+    while i + 1 < caps.len() {
+        if (caps[i + 1].0 - caps[i].1).abs() > 0.15 {
+            i += 1;
+            continue;
+        }
+        let prev_t = caps[i].2.clone();
+        let next_t = caps[i + 1].2.clone();
+        let mid_word = boundary_is_mid_word(&prev_t, &next_t);
+        if !mid_word {
+            i += 1;
+            continue;
+        }
+        let combined = join_caption_text(&prev_t, &next_t);
+        let combined_len = caption_visible_len(&combined);
+        let total_dur = caps[i + 1].1 - caps[i].0;
+        if combined_len <= VOD_MAX_CAPTION_CHARS && total_dur <= VOD_MAX_CAPTION_SECS {
+            caps[i].2 = combined;
+            caps[i].1 = caps[i + 1].1;
+            caps.remove(i + 1);
+            continue;
+        }
+        let (a, b) = split_text_in_two(&combined);
+        if !b.is_empty() && (a != prev_t || b != next_t) {
+            let wa = caption_visible_len(&a).max(1) as f64;
+            let wb = caption_visible_len(&b).max(1) as f64;
+            let cut_t = caps[i].0 + total_dur * (wa / (wa + wb));
+            let s = caps[i].0;
+            let e = caps[i + 1].1;
+            caps[i] = (s, cut_t, a);
+            caps[i + 1] = (cut_t, e, b);
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+}
+
 // A Japanese model occasionally hallucinates a short Latin-only phrase on noisy audio ("Who talked about?").
 fn is_latin_only_hallucination(text: &str) -> bool {
     let has_ja = text.chars().any(|c| ('\u{3040}'..='\u{30FF}').contains(&c) || ('\u{4E00}'..='\u{9FFF}').contains(&c));
@@ -1453,14 +1552,22 @@ fn vod_transcribe_blocking(
     let pre = 2.0_f64.min(start.max(0.0));
     let extract_start = start - pre;
     let dur = (end - extract_start).max(0.5).min(185.0);
+    let ss_s = format!("{extract_start:.3}");
+    let dur_s = format!("{dur:.3}");
+    let path_s = path.to_string_lossy().into_owned();
+    let mut ff_args: Vec<String> = vec![
+        "-nostdin".into(), "-hide_banner".into(), "-loglevel".into(), "error".into(),
+        "-ss".into(), ss_s, "-t".into(), dur_s, "-i".into(), path_s,
+    ];
+    // VOD audio pre-filter: softens background music / hiss before ASR. Override with VS_VOD_AUDIO_FILTER
+    // (any ffmpeg -af expression; "none" or "off" disables it).
+    if let Some(f) = vod_audio_filter() {
+        ff_args.push("-af".into());
+        ff_args.push(f);
+    }
+    ff_args.extend(["-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"].iter().map(|s| s.to_string()));
     let ff = std::process::Command::new("ffmpeg")
-        .args([
-            "-nostdin", "-hide_banner", "-loglevel", "error",
-            "-ss", &format!("{extract_start:.3}"),
-            "-t", &format!("{dur:.3}"),
-            "-i", &path.to_string_lossy(),
-            "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1",
-        ])
+        .args(&ff_args)
         .output()
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to run ffmpeg (ffmpeg must be installed in the container): {e}")))?;
     if !ff.status.success() {
@@ -1533,11 +1640,11 @@ fn vod_transcribe_blocking(
                 prev_t = t_end;
             }
         };
-        let run_window = |a: f64, b: f64, out: &mut Vec<(f64, f64, String)>| -> Result<(), (StatusCode, String)> {
+        let run_window = |a: f64, b: f64, pre_roll: f64, out: &mut Vec<(f64, f64, String)>| -> Result<(), (StatusCode, String)> {
             let (sub_start_t, win_start) = if a <= start + 0.05 {
                 (extract_start, start)
             } else {
-                ((a - 2.0).max(extract_start), a)
+                ((a - pre_roll).max(extract_start), a)
             };
             let sub_end_t = (b + VOD_VAD_WINDOW_PAD).min(end);
             let s0 = ((sub_start_t - extract_start) * 16_000.0).round().max(0.0) as usize;
@@ -1565,14 +1672,25 @@ fn vod_transcribe_blocking(
             _ => Vec::new(),
         };
         let windows = vad_speech_windows(&spans, VOD_VAD_PAUSE_MERGE, VOD_VAD_WINDOW_GAP, VOD_VAD_WINDOW_MAX);
-        if !windows.is_empty() {
-            for (a, b) in &windows {
-                run_window(*a, *b, &mut raw_caps)?;
+        for (a, b) in &windows {
+            let mut one: Vec<(f64, f64, String)> = Vec::new();
+            run_window(*a, *b, 2.0, &mut one)?;
+            if window_needs_second_pass(&one, *a, *b) {
+                let mut alt: Vec<(f64, f64, String)> = Vec::new();
+                run_window(*a, *b, VOD_VAD_ALT_PREROLL, &mut alt)?;
+                // Alternate decode only fills time the first decode left empty (no duplicate captions).
+                for (s, e, t) in alt {
+                    let overlaps = one.iter().any(|(ps, pe, _)| e.min(*pe) - s.max(*ps) > 0.12);
+                    if !overlaps {
+                        one.push((s, e, t));
+                    }
+                }
             }
+            raw_caps.extend(one);
         }
         // The whole-chunk pass fills phrases the short windows missed; windows keep their better timing.
         let mut base_caps: Vec<(f64, f64, String)> = Vec::new();
-        run_window(start, end, &mut base_caps)?;
+        run_window(start, end, 2.0, &mut base_caps)?;
         finalized = if windows.is_empty() {
             finalize_vod_captions(base_caps)
         } else {
@@ -1590,6 +1708,7 @@ fn vod_transcribe_blocking(
         let cur = finalized[i].2.clone();
         finalized[i].2 = trim_dup_prefix(&prev, &cur);
     }
+    repair_word_splits(&mut finalized);
     let mut segments: Vec<Value> = Vec::with_capacity(finalized.len());
     for (s, e, part) in finalized {
         segments.push(json!({
@@ -2389,6 +2508,28 @@ mod tests {
         let packed = vad_speech_windows(&[(1.0, 1.9), (2.5, 2.9)], 0.30, 0.80, 10.0);
         assert_eq!(packed, vec![(1.0, 2.9)]);
         assert!(vad_speech_windows(&[], 0.30, 0.80, 10.0).is_empty());
+    }
+
+    #[test]
+    fn audio_filter_default_and_disable_values() {
+        assert_eq!(parse_vod_audio_filter("lowpass=f=5500"), Some("lowpass=f=5500".to_string()));
+        assert_eq!(parse_vod_audio_filter("none"), None);
+        assert_eq!(parse_vod_audio_filter(" OFF "), None);
+        assert_eq!(parse_vod_audio_filter("  "), None);
+        assert_eq!(parse_vod_audio_filter(DEFAULT_VOD_AUDIO_FILTER), Some(DEFAULT_VOD_AUDIO_FILTER.to_string()));
+    }
+
+    #[test]
+    fn weak_windows_request_a_second_pass() {
+        // 5 s window with one short caption -> weak
+        assert!(window_needs_second_pass(&[(1.0, 1.6, "それだけ待機!".to_string())], 0.0, 5.3));
+        // well covered window -> no second pass
+        let good = vec![
+            (0.1, 2.4, "小さいスロットの方全然回せないから、".to_string()),
+            (2.4, 4.8, "こっちの方がこっちかこっちか。".to_string()),
+        ];
+        assert!(!window_needs_second_pass(&good, 0.0, 4.8));
+        assert!(window_needs_second_pass(&[], 0.0, 3.0));
     }
 
     #[test]
