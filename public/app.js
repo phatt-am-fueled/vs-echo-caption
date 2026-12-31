@@ -60,7 +60,9 @@
   const infoBtn = $('infoBtn'), infoPop = $('infoPop'), historyBtn = $('historyBtn');
 
   // ---------- tuning ----------
-  const FINAL_TTL = 10000;       // finalized sentence stays on screen this long (ms)
+  const FINAL_TTL = 10000;       // finalized sentence stays in memory this long (ms)
+  const SILENCE_HIDE_MS = 900;   // live overlay hides this long after the last heard audio (no speech -> gone)
+  const FINAL_STALE_MS = 1500;   // a finalized sentence never lingers longer than this in the live overlay
   const VOD_CHUNK = 60;          // seconds of audio per pre-translation chunk
   const VOD_LOOKAHEAD = 180;     // pre-translate this many seconds ahead of the playhead
   const VOD_MIN_AHEAD = 36;      // when < 20% of the 3-min lookahead remains, extend the horizon
@@ -113,6 +115,19 @@
 
   // audio meter state
   let meterLevel = 0, meterLastSoundAt = 0, meterHadSound = false, meterStartedAt = 0, meterExpectSound = true;
+  // live overlay: true while audio is being heard; flips off SILENCE_HIDE_MS after the last sound
+  let voiceActive = false, voiceTimer = 0;
+  function noteVoiceSound() {
+    if (!listening) return;
+    voiceActive = true;
+    clearTimeout(voiceTimer);
+    voiceTimer = setTimeout(() => {
+      voiceTimer = 0;
+      if (!listening) return;
+      voiceActive = false;
+      renderSubs();
+    }, SILENCE_HIDE_MS);
+  }
 
   // ---------- small UI helpers ----------
   function setAsr(state, text) {
@@ -393,19 +408,23 @@
     return '…' + s.slice(cut);
   }
 
+  // Live overlay is always a SINGLE line: the caption for the speech happening right now.
+  // While audio is heard it shows the live partial (or the just-finalized sentence); once the sound stops for
+  // SILENCE_HIDE_MS the overlay is emptied, so silence hides the subtitle completely.
   function buildSubRows(doc) {
-    const rows = [];
-    for (const f of finals) {
-      const th = clipTail(f.th, 260), ja = clipTail(f.ja, 180);
-      const row = f.th ? subRow(doc, 'final', th, ja, f.status === 'pending')
-                       : subRow(doc, 'final', '', ja, true);
-      if (row) rows.push(row);
-    }
+    if (!voiceActive) return [];
     if (live) {
       const row = subRow(doc, 'live', clipTail(live.th, 140), clipTail(live.ja, 90), !live.th);
-      if (row) rows.push(row);
+      if (row) return [row];
     }
-    return rows;
+    const last = finals[finals.length - 1];
+    if (last && Date.now() - last.at < FINAL_STALE_MS) {
+      const th = clipTail(last.th, 260), ja = clipTail(last.ja, 180);
+      const row = last.th ? subRow(doc, 'final', th, ja, last.status === 'pending')
+                          : subRow(doc, 'final', '', ja, last.status === 'pending');
+      if (row) return [row];
+    }
+    return [];
   }
 
   function renderSubs() {
@@ -508,9 +527,10 @@
     doc.documentElement.style.setProperty('--sub-bg-alpha', (settings.bgAlpha / 100).toFixed(2));
     const rows = vod && vod.active ? vodSubRows(doc) : buildSubRows(doc);
     if (!rows.length) {
+      if (listening) { stack.replaceChildren(); return; }
       const idle = doc.createElement('div');
       idle.className = 'pip-idle';
-      idle.textContent = listening ? 'Waiting for captions…' : 'Click “Start tab captions” and live subtitles will float here';
+      idle.textContent = 'Click “Start tab captions” and live subtitles will float here';
       stack.replaceChildren(idle);
     } else {
       stack.replaceChildren.apply(stack, rows);
@@ -645,9 +665,8 @@
 
   function vodActiveSegments(t) {
     const segs = vodCollectSegments();
-    let act = segs.filter((s) => t >= s.start - 0.12 && t <= s.end + 0.25);
-    if (!act.length) act = segs.filter((s) => s.end < t && t - s.end <= 0.8).slice(-1);
-    return act.slice(-2);
+    const act = segs.filter((s) => t >= s.start - 0.08 && t <= s.end + 0.08);
+    return act.slice(-1);
   }
 
   function vodSubRows(doc) {
@@ -1134,6 +1153,7 @@
   // ---------- audio meter ----------
   function meterReset() {
     meterLevel = 0; meterLastSoundAt = 0; meterHadSound = false; meterStartedAt = Date.now();
+    clearTimeout(voiceTimer); voiceTimer = 0; voiceActive = false;
     meterFill.style.width = '0%';
     meterDb.textContent = '—';
     meterState.className = 'meter-state';
@@ -1154,7 +1174,7 @@
     const now = Date.now();
     if (!meterStartedAt) meterStartedAt = now;
     const hasSound = rms > 1e-4;
-    if (hasSound) { meterLastSoundAt = now; meterHadSound = true; }
+    if (hasSound) { meterLastSoundAt = now; meterHadSound = true; noteVoiceSound(); }
     if (hasSound || meterLevel > 2) meterDb.textContent = Math.round(db) + ' dB';
     else meterDb.textContent = 'No audio';
     const silentFor = meterHadSound ? (now - meterLastSoundAt > 2000) : (now - meterStartedAt > 2600);
@@ -1281,6 +1301,7 @@
     sendAsr({ type: 'stop' });
     updateControls();
     meterReset();
+    renderSubs();
   }
 
   // ---------- "test with an audio file": feeds decoded 16 kHz audio at real-time pace, same pipeline ----------
