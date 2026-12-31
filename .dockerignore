@@ -1,6 +1,7 @@
 .git
 node_modules
 native/target
+nmt-models
 **/.DS_Store
 *.log
 docs

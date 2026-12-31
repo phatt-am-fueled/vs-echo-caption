@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""Local NLLB-200 translation service for VS Echo Caption.
+
+POST /translate {"text", "from", "to"} -> {"text"}
+GET  /health                              -> {"ok", "model"}
+
+Runs a CTranslate2 NLLB-200 model on CPU with SentencePiece. Fully local: no network calls.
+"""
+import argparse
+import json
+import os
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+# NLLB-200 (FLORES-200) codes for the UI's source and target languages.
+LANG_CODES = {
+    "af": "afr_Latn", "am": "amh_Ethi", "ar": "arb_Arab", "az": "azj_Latn", "be": "bel_Cyrl",
+    "bg": "bul_Cyrl", "bn": "ben_Beng", "bs": "bos_Latn", "cs": "ces_Latn", "da": "dan_Latn",
+    "de": "deu_Latn", "el": "ell_Grek", "en": "eng_Latn", "es": "spa_Latn", "et": "est_Latn",
+    "fa": "pes_Arab", "fi": "fin_Latn", "fr": "fra_Latn", "gu": "guj_Gujr", "he": "heb_Hebr",
+    "hi": "hin_Deva", "hr": "hrv_Latn", "hu": "hun_Latn", "hy": "hye_Armn", "id": "ind_Latn",
+    "is": "isl_Latn", "it": "ita_Latn", "ja": "jpn_Jpan", "ka": "kat_Geor", "kk": "kaz_Cyrl",
+    "km": "khm_Khmr", "kn": "kan_Knda", "ko": "kor_Hang", "ku": "ckb_Arab", "ky": "kir_Cyrl",
+    "lo": "lao_Laoo", "lt": "lit_Latn", "lv": "lvs_Latn", "mk": "mkd_Cyrl", "ml": "mal_Mlym",
+    "mn": "khk_Cyrl", "mr": "mar_Deva", "ms": "zsm_Latn", "my": "mya_Mymr", "nl": "nld_Latn",
+    "no": "nob_Latn", "or": "ory_Orya", "pa": "pan_Guru", "pl": "pol_Latn", "pt": "por_Latn",
+    "ro": "ron_Latn", "ru": "rus_Cyrl", "si": "sin_Sinh", "sk": "slk_Latn", "sl": "slv_Latn",
+    "sq": "als_Latn", "sr": "srp_Cyrl", "sv": "swe_Latn", "ta": "tam_Taml", "te": "tel_Telu",
+    "tg": "tgk_Cyrl", "th": "tha_Thai", "tk": "tuk_Latn", "tr": "tur_Latn", "uk": "ukr_Cyrl",
+    "ur": "urd_Arab", "vi": "vie_Latn", "zh": "zho_Hans", "zh-cn": "zho_Hans",
+    "zh-tw": "zho_Hant", "yue": "yue_Hant",
+}
+
+
+def nllb_code(lang):
+    l = (lang or "").strip().lower().replace("_", "-")
+    if l in LANG_CODES:
+        return LANG_CODES[l]
+    return LANG_CODES.get(l.split("-")[0])
+
+
+def guess_source(text):
+    """Best-effort source language for from=auto (the UI normally sends an explicit language)."""
+    for ch in text:
+        o = ord(ch)
+        if 0x3040 <= o <= 0x30FF or 0x4E00 <= o <= 0x9FFF:
+            return "ja"
+        if 0xAC00 <= o <= 0xD7AF:
+            return "ko"
+        if 0x0E00 <= o <= 0x0E7F:
+            return "th"
+        if 0x0600 <= o <= 0x06FF:
+            return "ar"
+        if 0x0400 <= o <= 0x04FF:
+            return "ru"
+        if 0x0900 <= o <= 0x097F:
+            return "hi"
+    return "en"
+
+
+class Nllb:
+    def __init__(self, model_dir, threads):
+        import ctranslate2
+        import sentencepiece as spm
+
+        self._lock = threading.Lock()
+        self.translator = ctranslate2.Translator(
+            model_dir, device="cpu", compute_type="int8", intra_threads=threads, inter_threads=1
+        )
+        self.sp = spm.SentencePieceProcessor(model_file=os.path.join(model_dir, "sentencepiece.bpe.model"))
+
+    def translate(self, text, src, tgt):
+        tokens = [src] + self.sp.encode(text, out_type=str) + ["</s>"]
+        with self._lock:
+            res = self.translator.translate_batch(
+                [tokens],
+                target_prefix=[[tgt]],
+                beam_size=4,
+                max_decoding_length=256,
+                repetition_penalty=1.05,
+            )
+        out = list(res[0].hypotheses[0])
+        if out and out[0] == tgt:
+            out = out[1:]
+        return self.sp.decode(out).strip()
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "VS-Echo-NMT/1.0"
+
+    def _send(self, code, obj):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, fmt, *args):
+        if self.server.verbose:
+            super().log_message(fmt, *args)
+
+    def do_GET(self):
+        if self.path.rstrip("/") in ("", "/health"):
+            return self._send(200, {"ok": True, "model": self.server.model_name})
+        self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        if self.path.rstrip("/") not in ("/translate", "/v1/translate"):
+            return self._send(404, {"error": "not found"})
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(n) or b"{}")
+        except Exception as e:
+            return self._send(400, {"error": f"bad request: {e}"})
+        text = str(req.get("text") or "").strip()
+        if not text:
+            return self._send(400, {"error": "text is required"})
+        if len(text) > 3000:
+            return self._send(413, {"error": "text too long"})
+        src_lang = str(req.get("from") or "auto").strip().lower()
+        if src_lang == "auto":
+            src_lang = guess_source(text)
+        tgt_lang = str(req.get("to") or "th").strip().lower()
+        src = nllb_code(src_lang)
+        tgt = nllb_code(tgt_lang)
+        if not src or not tgt:
+            return self._send(400, {"error": f"unsupported language: {src_lang} -> {tgt_lang}"})
+        if src == tgt:
+            return self._send(200, {"text": text, "from": src_lang, "to": tgt_lang})
+        try:
+            out = self.server.nllb.translate(text, src, tgt)
+        except Exception as e:
+            return self._send(500, {"error": f"translate failed: {e}"})
+        if not out:
+            return self._send(500, {"error": "empty translation"})
+        self._send(200, {"text": out})
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--host", default=os.environ.get("HOST", "0.0.0.0"))
+    ap.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8765")))
+    ap.add_argument(
+        "--model-dir",
+        default=os.environ.get("VS_NMT_MODEL_DIR", "/models/nllb-200-distilled-600M-ct2-int8"),
+    )
+    ap.add_argument("--threads", type=int, default=int(os.environ.get("VS_NMT_THREADS", "4")))
+    ap.add_argument("--verbose", action="store_true")
+    args = ap.parse_args()
+    if not os.path.isfile(os.path.join(args.model_dir, "model.bin")):
+        raise SystemExit(
+            f"NMT model not found in {args.model_dir} — run ./scripts/setup-nmt.sh [600M|1.3B] first"
+        )
+    print(f"Loading NLLB model: {args.model_dir} (threads={args.threads})", flush=True)
+    nllb = Nllb(args.model_dir, args.threads)
+    srv = ThreadingHTTPServer((args.host, args.port), Handler)
+    srv.nllb = nllb
+    srv.model_name = os.path.basename(os.path.normpath(args.model_dir))
+    srv.verbose = args.verbose
+    print(f"NMT server ready on http://{args.host}:{args.port} ({srv.model_name})", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

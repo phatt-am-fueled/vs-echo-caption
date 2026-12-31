@@ -14,6 +14,7 @@ public/vendor/*.wasm
 
 # Local runtime state / temporary files
 public/models/.models-state.json
+nmt-models/
 *.part
 .upload-*
 .download-*

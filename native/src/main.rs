@@ -605,6 +605,7 @@ fn cache_put(c: &mut TrCache, key: String, val: String) {
 ///   VS_TRANSLATOR=local            — Ollama / LM Studio / any OpenAI-compatible chat server
 ///                                    (VS_LOCAL_URL, VS_LOCAL_MODEL, optional VS_LOCAL_API_KEY,
 ///                                     optional VS_LOCAL_REASONING_EFFORT e.g. "none" to disable thinking)
+///   VS_TRANSLATOR=nmt              — local NLLB-200 NMT service (nmt/nmt_server.py, VS_NMT_URL)
 ///   VS_TRANSLATOR=gemini           — Gemini API (GEMINI_API_KEY, VS_GEMINI_MODEL)
 #[derive(Clone)]
 struct TranslatorCfg {
@@ -613,6 +614,7 @@ struct TranslatorCfg {
     local_model: String,
     local_key: Option<String>,
     local_reasoning_effort: Option<String>,
+    nmt_url: String,
     gemini_key: String,
     gemini_model: String,
 }
@@ -622,6 +624,7 @@ impl TranslatorCfg {
         let raw = std::env::var("VS_TRANSLATOR").unwrap_or_else(|_| "google".to_string());
         let kind = match raw.trim().to_ascii_lowercase().as_str() {
             "local" | "ollama" | "lmstudio" | "openai" => "local",
+            "nmt" | "nllb" => "nmt",
             "gemini" => "gemini",
             _ => "google",
         }
@@ -639,16 +642,18 @@ impl TranslatorCfg {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let nmt_url = std::env::var("VS_NMT_URL").unwrap_or_else(|_| "http://127.0.0.1:8765/translate".to_string());
         let gemini_key = std::env::var("GEMINI_API_KEY")
             .or_else(|_| std::env::var("VS_GEMINI_API_KEY"))
             .unwrap_or_default();
         let gemini_model = std::env::var("VS_GEMINI_MODEL").unwrap_or_else(|_| "gemini-2.5-flash".to_string());
-        Self { kind, local_url, local_model, local_key, local_reasoning_effort, gemini_key, gemini_model }
+        Self { kind, local_url, local_model, local_key, local_reasoning_effort, nmt_url, gemini_key, gemini_model }
     }
 
     fn label(&self) -> String {
         match self.kind.as_str() {
             "local" => format!("local LLM ({}) at {}", self.local_model, self.local_url),
+            "nmt" => format!("local NMT at {}", self.nmt_url),
             "gemini" => format!("gemini ({})", self.gemini_model),
             _ => "google".to_string(),
         }
@@ -730,6 +735,28 @@ async fn fetch_translation_local(http: &reqwest::Client, cfg: &TranslatorCfg, te
     let out = clean_llm_output(raw);
     if out.is_empty() {
         return Err("empty local LLM translation".to_string());
+    }
+    Ok(out)
+}
+
+/// Local NLLB-200 NMT service (nmt/nmt_server.py): POST {text, from, to} -> {text}.
+async fn fetch_translation_nmt(http: &reqwest::Client, cfg: &TranslatorCfg, text: &str, from: &str, to: &str) -> Result<String, String> {
+    let url = cfg.nmt_url.trim();
+    let body = json!({ "text": text, "from": from, "to": to });
+    let r = http
+        .post(url)
+        .timeout(Duration::from_secs(15))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("nmt: {e}"))?;
+    if !r.status().is_success() {
+        return Err(format!("nmt HTTP {}", r.status().as_u16()));
+    }
+    let v: Value = r.json().await.map_err(|e| format!("nmt: {e}"))?;
+    let out = v.get("text").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    if out.is_empty() {
+        return Err("empty nmt translation".to_string());
     }
     Ok(out)
 }
@@ -851,6 +878,7 @@ fn force_fallback() -> bool {
 async fn fetch_translation(http: &reqwest::Client, tcfg: &TranslatorCfg, text: &str, from: &str, to: &str) -> Result<String, String> {
     match tcfg.kind.as_str() {
         "local" => return fetch_translation_local(http, tcfg, text, from, to).await,
+        "nmt" => return fetch_translation_nmt(http, tcfg, text, from, to).await,
         "gemini" => return fetch_translation_gemini(http, tcfg, text, from, to).await,
         _ => {}
     }
