@@ -265,11 +265,15 @@ pub struct Options {
     /// Save CPU in live sessions (for low/mid-range devices): run the end-of-turn head once per pause on a shorter
     /// window, count its time against the re-decode budget, and space out periodic re-decodes.
     pub low_cpu: bool,
+    /// Longest open sentence (seconds of audio, from its first word) before a live re-decode cuts it at the best
+    /// pause between words; 0 = no extra cut (the built-in 20 s compressed-length cap still applies). Keeps
+    /// continuous speech / singing from growing one unbounded sentence and bounds commit latency.
+    pub max_open: f64,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { clock: None, decode_rtf: 0.1, beam: DEFAULT_BEAM, low_cpu: false }
+        Options { clock: None, decode_rtf: 0.1, beam: DEFAULT_BEAM, low_cpu: false, max_open: 0.0 }
     }
 }
 

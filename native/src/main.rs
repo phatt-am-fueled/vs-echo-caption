@@ -408,6 +408,22 @@ fn send_events(bus: &broadcast::Sender<String>, evs: &[Event], last: bool) {
     let _ = bus.send(msg.to_string());
 }
 
+const DEFAULT_LIVE_MAX_OPEN: f64 = 8.0;
+
+/// How long (seconds) a live open sentence may grow before a re-decode cuts it at the best word pause.
+/// Override with VS_LIVE_MAX_OPEN (0 disables the extra cut; the built-in 20 s cap still applies).
+fn live_max_open() -> f64 {
+    static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("VS_LIVE_MAX_OPEN")
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| v.min(60.0))
+            .unwrap_or(DEFAULT_LIVE_MAX_OPEN)
+    })
+}
+
 fn asr_loop(
     models: ModelRegistry,
     lid_model: Option<Arc<lid::Model>>,
@@ -446,6 +462,7 @@ fn asr_loop(
                     let opts = Options {
                         clock: Some(Box::new(move || clock0.elapsed().as_secs_f64())),
                         beam: session_beam,
+                        max_open: live_max_open(),
                         ..Options::default()
                     };
                     let snapshot = registry_snapshot(&models);
@@ -489,6 +506,7 @@ fn asr_loop(
                                     let opts = Options {
                                         clock: Some(Box::new(move || clock0.elapsed().as_secs_f64())),
                                         beam: auto_beam,
+                                        max_open: live_max_open(),
                                         ..Options::default()
                                     };
                                     match snapshot.iter().copied().find(|m| m.has_lang(&det)) {

@@ -457,6 +457,17 @@ impl<'m> Session<'m> {
             self.freeze(j + 1, cut, SR);
             return;
         }
+        // live max_open: a long unpunctuated open sentence (continuous speech / singing) is cut at the best
+        // pause once it has grown past the limit, so commits stay frequent and bounded.
+        if self.opt.max_open > 0.0 {
+            if let Some((head, tail, cut)) = max_open_prefix(ws, self.opt.max_open) {
+                let n = head.len();
+                self.open = head;
+                self.open.extend(tail);
+                self.freeze(n, cut, CTX);
+                return;
+            }
+        }
         // no dot: when the re-decoded audio passes CAP, cut at the longest pause between words
         if self.dec_len > CAP && ws.len() > 1 {
             if let Some(j) = longest_pause(ws) {
@@ -658,6 +669,74 @@ pub(crate) fn compress(fr: &[f32], v: &[bool], a: i64) -> (Vec<f32>, Vec<i64>) {
 }
 
 /// Index j of the longest gap between word j and j + 1.
+/// Split an over-long open sentence near `max_open` seconds: returns (words to freeze, words left open, cut
+/// sample). The cut is the widest pause between words (or between tokens inside a long unspaced word, e.g.
+/// Japanese) whose time falls in the second half of the limit and no later than a little past it; otherwise the
+/// last boundary within the limit. A word split at a token boundary becomes two words (the second with `join`).
+fn max_open_prefix(ws: &[W], max_open: f64) -> Option<(Vec<W>, Vec<W>, i64)> {
+    if max_open <= 0.0 || ws.is_empty() {
+        return None;
+    }
+    let t0 = ws[0].t;
+    let limit = t0 + max_open;
+    if ws[ws.len() - 1].te < limit {
+        return None;
+    }
+    // (time, pause gap before it, word index, optional byte offset inside that word)
+    let mut best: Option<(f64, f64, usize, Option<usize>)> = None;
+    let mut last_in_limit: Option<(f64, usize, Option<usize>)> = None;
+    for (i, w) in ws.iter().enumerate() {
+        for k in 1..w.ts.len() {
+            let tb = w.ts[k].1;
+            let gap = (tb - w.ts[k - 1].1).max(0.0);
+            if tb <= limit {
+                last_in_limit = Some((tb, i, Some(w.ts[k].0)));
+            }
+            if tb >= t0 + max_open * 0.5 && tb <= limit + 0.5 && best.map_or(true, |(_, g, _, _)| gap > g) {
+                best = Some((tb, gap, i, Some(w.ts[k].0)));
+            }
+        }
+        if i + 1 < ws.len() {
+            let nt = ws[i + 1].t;
+            let gap = (nt - w.te).max(0.0);
+            if nt <= limit {
+                last_in_limit = Some((nt, i, None));
+            }
+            if nt >= t0 + max_open * 0.5 && nt <= limit + 0.5 && best.map_or(true, |(_, g, _, _)| gap > g) {
+                best = Some((nt, gap, i, None));
+            }
+        }
+    }
+    let (_, _, wi, off) = best.or_else(|| last_in_limit.map(|(t, i, o)| (t, 0.0, i, o)))?;
+    let mut head: Vec<W> = Vec::new();
+    let mut tail: Vec<W> = Vec::new();
+    let cut_t;
+    if let Some(bt) = off {
+        let w = &ws[wi];
+        if bt == 0 || bt >= w.w.len() || !w.w.is_char_boundary(bt) {
+            return None;
+        }
+        head.extend_from_slice(&ws[..wi]);
+        tail.extend_from_slice(&ws[wi + 1..]);
+        let left_te = w.ts.iter().rev().find(|(o, _)| *o < bt).map(|x| x.1).unwrap_or(w.t);
+        let right_t = w.ts.iter().find(|(o, _)| *o >= bt).map(|x| x.1).unwrap_or(w.te);
+        let hts: Vec<(usize, f64)> = w.ts.iter().filter(|(o, _)| *o < bt).cloned().collect();
+        head.push(W { w: w.w[..bt].into(), t: w.t, te: left_te, tw: left_te, lp: w.lp, ts: hts, join: w.join });
+        let sts: Vec<(usize, f64)> = w.ts.iter().filter(|(o, _)| *o >= bt).map(|(o, t)| (o - bt, *t)).collect();
+        tail.insert(0, W { w: w.w[bt..].into(), t: right_t, te: w.te, tw: w.tw.max(right_t), lp: w.lp, ts: sts, join: true });
+        cut_t = (left_te + right_t) / 2.0;
+    } else {
+        head.extend_from_slice(&ws[..=wi]);
+        tail.extend_from_slice(&ws[wi + 1..]);
+        cut_t = (ws[wi].te + ws[wi + 1].t) / 2.0;
+    }
+    if head.is_empty() || tail.is_empty() {
+        return None;
+    }
+    let cut = (cut_t * SR as f64).round() as i64;
+    Some((head, tail, cut))
+}
+
 pub(crate) fn longest_pause(ws: &[W]) -> Option<usize> {
     let mut best = None;
     let mut g = 0.0;
@@ -706,4 +785,42 @@ mod tests {
             assert!(!open_end(w, &km), "{w}");
         }
     }
+
+    #[test]
+    fn max_open_prefix_splits_long_sentence() {
+        let w = |t: f64, te: f64| W { w: "x".into(), t, te, tw: te, ..W::default() };
+        // shorter than the limit: no cut
+        assert!(max_open_prefix(&[w(0.0, 0.4), w(0.5, 0.9)], 8.0).is_none());
+        // 10 words over ~9.7 s, a wider pause after word 5 (gap 0.7 s) -> cut there
+        let mut ws: Vec<W> = (0..10).map(|i| w(i as f64, i as f64 + 0.5)).collect();
+        ws[6].t = 6.2;
+        ws[6].te = 6.7;
+        ws[7].t = 7.2;
+        ws[7].te = 7.7;
+        ws[8].t = 8.2;
+        ws[8].te = 8.7;
+        ws[9].t = 9.2;
+        ws[9].te = 9.7;
+        let (head, tail, _cut) = max_open_prefix(&ws, 8.0).expect("cut");
+        assert_eq!(head.len(), 6);
+        assert_eq!(tail.len(), 4);
+        // disabled when max_open = 0
+        assert!(max_open_prefix(&ws, 0.0).is_none());
+
+        // Japanese-like unspaced word with per-token times: split inside the word at the widest token pause
+        let times = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 1.4, 1.6, 1.8, 2.0];
+        let ts: Vec<(usize, f64)> = (0..10).map(|i| (i * 3, times[i])).collect();
+        let jw = vec![W { w: "あいうえおかきくけこ".into(), t: 0.0, te: 2.0, tw: 2.0, ts, ..W::default() }];
+        let (head, tail, cut) = max_open_prefix(&jw, 1.0).expect("split word");
+        assert_eq!(head.len(), 1);
+        assert_eq!(tail.len(), 1);
+        assert_eq!(head[0].w, "あいうえおか");
+        assert_eq!(head[0].te, 1.0);
+        assert_eq!(tail[0].w, "きくけこ");
+        assert_eq!(tail[0].t, 1.4);
+        assert!(tail[0].join);
+        assert_eq!(cut, 19200);
+        assert!(max_open_prefix(&jw, 3.0).is_none());
+    }
+
 }
