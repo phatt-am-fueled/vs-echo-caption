@@ -1,4 +1,25 @@
 services:
+  nmt:
+    build:
+      context: .
+      dockerfile: nmt/Dockerfile
+    image: vs-echo-caption-nmt:latest
+    container_name: vs-echo-caption-nmt
+    ports:
+      - "127.0.0.1:8765:8765"   # local NLLB-200 translation service (API for debugging)
+    environment:
+      - VS_NMT_MODEL_DIR=/models/nllb-200-distilled-600M-ct2-int8   # or ...-1.3B-ct2-int8 after ./scripts/setup-nmt.sh 1.3B
+      - VS_NMT_THREADS=4        # CTranslate2 CPU threads
+    volumes:
+      - ./nmt-models:/models:ro  # downloaded by ./scripts/setup-nmt.sh
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
+    restart: unless-stopped
+
   vs-echo-caption:
     build: .
     image: vs-echo-caption:latest
@@ -7,18 +28,24 @@ services:
       - "127.0.0.1:8787:8787"   # this machine only; change to "8787:8787" to allow other devices on your LAN
     extra_hosts:
       - "host.docker.internal:host-gateway"   # lets the container reach an LLM running on the host (Ollama / LM Studio)
+    depends_on:
+      nmt:
+        condition: service_healthy
     environment:
       - TINYASR_THREADS=4        # tinyasr worker threads (tune to your CPU)
       # - TINYASR_BEAM=4
       # - VS_LIVE_MAX_OPEN=8       # max seconds a live open sentence grows before cutting at a word pause (0 disables)
       # - VS_VOD_AUDIO_FILTER=highpass=f=120,lowpass=f=5500   # default VOD audio filter; use "none" to disable
-      # Translation provider: local Ollama / LM Studio on the host (all-local, no cloud translation)
-      - VS_TRANSLATOR=local
-      - VS_LOCAL_URL=http://host.docker.internal:11434/v1
-      - VS_LOCAL_MODEL=qwen3.5:4b
-      - VS_LOCAL_REASONING_EFFORT=none   # Ollama: disable thinking for fast subtitle translation (empty = server default)
+      # Translation provider: local NLLB-200 NMT service (the `nmt` service above) — fast, deterministic, all-local
+      - VS_TRANSLATOR=nmt
+      - VS_NMT_URL=http://nmt:8765/translate
+      # Alternative: local LLM via Ollama / LM Studio on the host
+      # - VS_TRANSLATOR=local
+      # - VS_LOCAL_URL=http://host.docker.internal:11434/v1
+      # - VS_LOCAL_MODEL=qwen3.5:4b
+      # - VS_LOCAL_REASONING_EFFORT=none   # Ollama: disable thinking for fast subtitle translation
       # - VS_LOCAL_API_KEY=...            # if the local OpenAI-compatible server needs a bearer token
-      # Cloud providers (not used while VS_TRANSLATOR=local):
+      # Cloud providers (not used while VS_TRANSLATOR=nmt):
       # - VS_TRANSLATOR=google            # free Google Translate web endpoints
       # - VS_TRANSLATOR=gemini            # Gemini API: also set GEMINI_API_KEY and optionally VS_GEMINI_MODEL
     volumes:

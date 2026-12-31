@@ -27,7 +27,7 @@ Default ASR: [tinyasr](https://github.com/dkaraush/tinyasr) (Apache-2.0). Model-
 - **Automatic quality modes** — video content uses high-accuracy mode (`beam 6`, more retries) with a live preview translation so captions appear quickly and after seeks, while finalized sentences are re-translated accurately; live streams use low-latency realtime mode.
 - **Subtitle tools** — single-line realtime subtitle overlay that follows the speech and disappears during silence, draggable position (saved), fullscreen, Picture-in-Picture floating subtitles, subtitle-only layout, adjustable size/opacity, transcript drawer with time ranges per line (click a VOD line to seek), cached translations so seeking back never re-translates, copy all.
 - **Model manager (UI)** — enable/disable models without restarting, upload local `.tzf`/`.tzf.gz` files, download missing models with one click, or delete model files.
-- **Rust native backend** — Rust/axum server over WebSocket for real-time ASR (streaming partials with full-context second pass, beam 4) and a translation proxy. Pluggable translation provider: Google Translate (default), a local LLM via Ollama / LM Studio, or the Gemini API.
+- **Rust native backend** — Rust/axum server over WebSocket for real-time ASR (streaming partials with full-context second pass, beam 4) and a translation proxy. Pluggable translation provider: local NLLB-200 NMT service (compose default), a local LLM via Ollama / LM Studio, Google Translate, or the Gemini API.
 
 ## Deploy with Docker Compose
 
@@ -35,6 +35,7 @@ Default ASR: [tinyasr](https://github.com/dkaraush/tinyasr) (Apache-2.0). Model-
 git clone git@github.com:phatt-am-fueled/vs-echo-caption.git
 cd vs-echo-caption
 ./scripts/setup-assets.sh   # download runtime assets + base models (~80 MB; required)
+./scripts/setup-nmt.sh      # download the local NLLB-200 translation model (~625 MB; required by the compose nmt service)
 docker compose up -d --build
 # open http://localhost:8787
 ```
@@ -61,16 +62,25 @@ The Docker image includes `ffmpeg` (needed for VOD). `./public` is mounted read-
 
 ## Translation providers
 
-The translator is selected with environment variables (default: Google Translate web endpoints):
+The translator is selected with environment variables (code default: Google Translate; **the bundled `compose.yaml` defaults to the fully local NLLB-200 NMT service**):
 
 | Provider | Variables | Notes |
 |---|---|---|
-| Google Translate (default) | — | Free web endpoints, no key; can rate-limit |
+| Local NLLB-200 NMT (compose default) | `VS_TRANSLATOR=nmt`, `VS_NMT_URL` (default `http://127.0.0.1:8765/translate`); nmt service: `VS_NMT_MODEL_DIR`, `VS_NMT_THREADS` | `nmt/` CTranslate2 + SentencePiece service, `./scripts/setup-nmt.sh [600M\|1.3B]` downloads the model into `nmt-models/`. Fully local, fast and deterministic; no LLM |
 | Local LLM (Ollama / LM Studio) | `VS_TRANSLATOR=local`, `VS_LOCAL_URL`, `VS_LOCAL_MODEL`, optional `VS_LOCAL_API_KEY`, optional `VS_LOCAL_REASONING_EFFORT` | OpenAI-compatible `/chat/completions`; fully local, no quota. In Docker use `http://host.docker.internal:11434/v1` (Ollama) or `:1234/v1` (LM Studio). Set `VS_LOCAL_REASONING_EFFORT=none` for thinking models (e.g. Qwen3.5 on Ollama) so thinking is off and subtitle translation stays fast |
+| Google Translate | — | Free web endpoints, no key; can rate-limit |
 | Gemini API | `VS_TRANSLATOR=gemini`, `GEMINI_API_KEY`, optional `VS_GEMINI_MODEL` (default `gemini-2.5-flash`) | Fast cloud translation |
 
 ```yaml
-# compose.yaml — example: local Ollama on the host, model qwen3.5:4b
+# compose.yaml — local NLLB-200 service (default in this repo)
+environment:
+  - VS_TRANSLATOR=nmt
+  - VS_NMT_URL=http://nmt:8765/translate
+```
+
+Switch to the local LLM instead:
+
+```yaml
 environment:
   - VS_TRANSLATOR=local
   - VS_LOCAL_URL=http://host.docker.internal:11434/v1
