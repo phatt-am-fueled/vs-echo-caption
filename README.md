@@ -66,15 +66,16 @@ The translator is selected with environment variables (default: Google Translate
 | Provider | Variables | Notes |
 |---|---|---|
 | Google Translate (default) | — | Free web endpoints, no key; can rate-limit |
-| Local LLM (Ollama / LM Studio) | `VS_TRANSLATOR=local`, `VS_LOCAL_URL`, `VS_LOCAL_MODEL`, optional `VS_LOCAL_API_KEY` | OpenAI-compatible `/chat/completions`; fully local, no quota. In Docker use `http://host.docker.internal:11434/v1` (Ollama) or `:1234/v1` (LM Studio) |
+| Local LLM (Ollama / LM Studio) | `VS_TRANSLATOR=local`, `VS_LOCAL_URL`, `VS_LOCAL_MODEL`, optional `VS_LOCAL_API_KEY`, optional `VS_LOCAL_REASONING_EFFORT` | OpenAI-compatible `/chat/completions`; fully local, no quota. In Docker use `http://host.docker.internal:11434/v1` (Ollama) or `:1234/v1` (LM Studio). Set `VS_LOCAL_REASONING_EFFORT=none` for thinking models (e.g. Qwen3.5 on Ollama) so thinking is off and subtitle translation stays fast |
 | Gemini API | `VS_TRANSLATOR=gemini`, `GEMINI_API_KEY`, optional `VS_GEMINI_MODEL` (default `gemini-2.5-flash`) | Fast cloud translation |
 
 ```yaml
-# compose.yaml — example: local Ollama on the host, model qwen2.5:3b
+# compose.yaml — example: local Ollama on the host, model qwen3.5:4b
 environment:
   - VS_TRANSLATOR=local
   - VS_LOCAL_URL=http://host.docker.internal:11434/v1
-  - VS_LOCAL_MODEL=qwen2.5:3b
+  - VS_LOCAL_MODEL=qwen3.5:4b
+  - VS_LOCAL_REASONING_EFFORT=none
 ```
 
 Live preview translations are debounced (`PARTIAL_MIN_GAP = 500 ms`) and only the open sentence is sent, so caption updates follow the speech without waiting for the sentence to finish.
