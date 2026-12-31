@@ -961,6 +961,145 @@ struct VodTrReq {
     beam: Option<usize>,
 }
 
+const VOD_MAX_CAPTION_CHARS: usize = 44;
+
+fn caption_visible_len(s: &str) -> usize {
+    s.chars().filter(|c| !c.is_whitespace()).count()
+}
+
+fn is_sentence_terminator(c: char) -> bool {
+    matches!(c, '。' | '！' | '？' | '!' | '?' | '…' | '‼' | '⁉')
+}
+
+fn split_sentence_parts(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        cur.push(c);
+        let is_dot_end = c == '.' && (i + 1 == chars.len() || chars[i + 1].is_whitespace());
+        if is_sentence_terminator(c) || is_dot_end {
+            while i + 1 < chars.len() {
+                let n = chars[i + 1];
+                if is_sentence_terminator(n) || n == '.' || matches!(n, '」' | '』' | '）' | ')' | '”' | '’' | '"' | '\'' | ']') {
+                    i += 1;
+                    cur.push(n);
+                } else {
+                    break;
+                }
+            }
+            let t = cur.trim();
+            if !t.is_empty() { out.push(t.to_string()); }
+            cur.clear();
+        }
+        i += 1;
+    }
+    let t = cur.trim();
+    if !t.is_empty() { out.push(t.to_string()); }
+    out
+}
+
+fn split_long_caption(part: &str) -> Vec<String> {
+    if caption_visible_len(part) <= VOD_MAX_CAPTION_CHARS { return vec![part.to_string()]; }
+    // 1) break at commas / semicolons / colons
+    let mut pieces: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for ch in part.chars() {
+        cur.push(ch);
+        if matches!(ch, '、' | '，' | ',' | '；' | ';' | '：' | ':' | '。') {
+            let t = cur.trim();
+            if !t.is_empty() { pieces.push(t.to_string()); }
+            cur.clear();
+        }
+    }
+    let t = cur.trim();
+    if !t.is_empty() { pieces.push(t.to_string()); }
+    // 2) hard-split any piece still longer than the cap (prefer spaces)
+    let mut atoms: Vec<String> = Vec::new();
+    for p in pieces {
+        if caption_visible_len(&p) <= VOD_MAX_CAPTION_CHARS { atoms.push(p); continue; }
+        let chars: Vec<char> = p.chars().collect();
+        let mut start = 0;
+        while start < chars.len() {
+            let mut end = (start + VOD_MAX_CAPTION_CHARS).min(chars.len());
+            if end < chars.len() {
+                let half = start + VOD_MAX_CAPTION_CHARS / 2;
+                if let Some(pos) = (half..end).rev().find(|&k| chars[k].is_whitespace()) {
+                    end = pos + 1;
+                }
+            }
+            let seg: String = chars[start..end].iter().collect();
+            let s = seg.trim();
+            if !s.is_empty() { atoms.push(s.to_string()); }
+            start = end;
+        }
+    }
+    // 3) greedily merge back up to the cap
+    let mut out: Vec<String> = Vec::new();
+    let mut buf = String::new();
+    for a in atoms {
+        if buf.is_empty() {
+            buf = a;
+        } else if caption_visible_len(&buf) + caption_visible_len(&a) <= VOD_MAX_CAPTION_CHARS {
+            buf.push(' ');
+            buf.push_str(&a);
+        } else {
+            out.push(buf);
+            buf = a;
+        }
+    }
+    if !buf.is_empty() { out.push(buf); }
+    out
+}
+
+fn split_caption_parts(text: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    for s in split_sentence_parts(text) {
+        for p in split_long_caption(&s) {
+            if !p.trim().is_empty() { parts.push(p); }
+        }
+    }
+    if parts.is_empty() && !text.trim().is_empty() { parts.push(text.trim().to_string()); }
+    parts
+}
+
+// 20 ms RMS envelope (dBFS) of the decoded chunk, used to snap sentence boundaries onto real pauses.
+fn energy_envelope(pcm: &[f32]) -> Vec<f32> {
+    const FRAME: usize = 320; // 20 ms at 16 kHz
+    pcm.chunks(FRAME)
+        .map(|f| {
+            let sum: f32 = f.iter().map(|x| x * x).sum();
+            let rms = (sum / (f.len().max(1) as f32)).sqrt();
+            20.0 * (rms + 1e-9).log10()
+        })
+        .collect()
+}
+
+fn snap_to_pause(env: &[f32], t_est: f64, lo_t: f64, hi_t: f64, extract_start: f64) -> f64 {
+    let frame_d = 0.02_f64;
+    let idx = |t: f64| -> isize { ((t - extract_start) / frame_d).round() as isize };
+    if env.is_empty() { return t_est; }
+    let lo = idx((t_est - 1.2).max(lo_t)).max(0) as usize;
+    let hi_cap = env.len() as isize - 1;
+    let hi = idx((t_est + 1.2).min(hi_t)).min(hi_cap);
+    if hi <= lo as isize + 2 { return t_est; }
+    let hi = hi as usize;
+    let mut sorted: Vec<f32> = env[lo..=hi].to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let median = sorted[sorted.len() / 2];
+    let (mut min_i, mut min_v) = (lo, env[lo]);
+    for (i, &v) in env.iter().enumerate().take(hi + 1).skip(lo) {
+        if v < min_v { min_v = v; min_i = i; }
+    }
+    if min_v > median - 5.0 { return t_est; }
+    let mut end_i = min_i;
+    while end_i + 1 <= hi && env[end_i + 1] < median - 4.0 { end_i += 1; }
+    let t = extract_start + (end_i as f64 + 0.5) * frame_d;
+    t.clamp(lo_t, hi_t)
+}
+
 fn vod_transcribe_blocking(
     path: &PathBuf,
     start: f64,
@@ -1020,13 +1159,43 @@ fn vod_transcribe_blocking(
     let mut tr = tinyasr::Transcription::new(&entry.models, &lang, beam.clamp(1, 16))
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let mut segments: Vec<Value> = Vec::new();
+    let env = energy_envelope(&pcm);
     let push_words = |ws: Vec<Word>, segments: &mut Vec<Value>| {
         let text = join_words(&ws);
         if text.trim().is_empty() { return; }
         let st = ws.first().map(|w| w.start as f64).unwrap_or(0.0) + extract_start;
         let en = ws.last().map(|w| w.end as f64).unwrap_or(0.0) + extract_start;
         if en <= start - 0.05 || st >= end { return; }
-        segments.push(json!({ "start": (st.max(0.0) * 1000.0).round() / 1000.0, "end": (en.max(0.0) * 1000.0).round() / 1000.0, "text": text }));
+        // Long pieces (several sentences / a very long sentence) are split into caption-sized parts
+        // (sentence punctuation first, then commas/spaces or a 44-char cap) so one subtitle never covers
+        // 8-10 s or wraps into a wall of text. Time is divided by visible character count and snapped
+        // onto the nearest real pause in the audio envelope.
+        let parts = split_caption_parts(&text);
+        let total_w: f64 = parts.iter().map(|p| caption_visible_len(p).max(1) as f64).sum::<f64>().max(1.0);
+        let mut acc = 0.0_f64;
+        let mut prev_t = st;
+        for (i, part) in parts.iter().enumerate() {
+            let w = caption_visible_len(part).max(1) as f64;
+            acc += w;
+            let last = i + 1 == parts.len();
+            let mut t_end = if last { en } else { st + (en - st) * (acc / total_w) };
+            if !last {
+                let lo_t = prev_t + 0.3;
+                let hi_t = (en - 0.3).max(lo_t);
+                t_end = snap_to_pause(&env, t_end, lo_t, hi_t, extract_start);
+                if t_end < lo_t { t_end = lo_t; }
+                if t_end > hi_t { t_end = hi_t; }
+                t_end = t_end.max(prev_t + 0.05).min(en - 0.05);
+            }
+            if t_end > prev_t {
+                segments.push(json!({
+                    "start": (prev_t.max(0.0) * 1000.0).round() / 1000.0,
+                    "end": (t_end.max(0.0) * 1000.0).round() / 1000.0,
+                    "text": part
+                }));
+            }
+            prev_t = t_end;
+        }
     };
     for ch in pcm.chunks(16_000) {
         tr.push(ch);
@@ -1775,5 +1944,32 @@ mod tests {
         let mut t = String::new();
         collect_translation_strings(&nested, &mut t);
         assert_eq!(t, "abc");
+    }
+
+    #[test]
+    fn caption_splits_at_sentence_punctuation() {
+        let s = "やめろと言われてもなんか法的に駄目にせよって言われても永遠にあれどういうことはすごいね。すごいのは褒めてないよ。";
+        let parts = split_caption_parts(s);
+        assert_eq!(parts.len(), 2);
+        assert!(parts[0].ends_with("すごいね。"));
+        assert_eq!(parts[1], "すごいのは褒めてないよ。");
+    }
+
+    #[test]
+    fn long_caption_splits_at_comma_or_char_cap() {
+        let s = "これはとても長い文章でカンマがないので文字数の上限で分割されるべきですそして二つ目の字幕になります。";
+        let parts = split_caption_parts(s);
+        assert!(parts.len() >= 2);
+        assert!(parts.iter().all(|p| caption_visible_len(p) <= VOD_MAX_CAPTION_CHARS));
+        let with_comma = "前半の文がここまでかなり長く続いていてこのままでは長すぎるので、後半の文がここから始まるよ。";
+        let p2 = split_caption_parts(with_comma);
+        assert_eq!(p2.len(), 2);
+        assert!(p2[0].ends_with('、'));
+    }
+
+    #[test]
+    fn short_caption_stays_single() {
+        let parts = split_caption_parts("こんにちは。");
+        assert_eq!(parts, vec!["こんにちは。".to_string()]);
     }
 }
