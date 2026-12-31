@@ -761,6 +761,8 @@ struct AppState {
     models: ModelRegistry,
     models_dir: PathBuf,
     vad_path: PathBuf,
+    /// Silero VAD shared by the VOD transcriber to split a chunk into speech-anchored windows.
+    vad: Option<Arc<tinyasr::Vad>>,
     lid_model: Option<Arc<lid::Model>>,
     /// 16 kHz samples currently waiting in the ASR queue (bounded by MAX_PENDING_SAMPLES).
     audio_pending: Arc<AtomicUsize>,
@@ -1151,6 +1153,290 @@ fn snap_to_pause(env: &[f32], t_est: f64, lo_t: f64, hi_t: f64, extract_start: f
     t.clamp(lo_t, hi_t)
 }
 
+const VOD_VAD_PAUSE_MERGE: f64 = 0.30; // speech spans closer than this are one utterance
+const VOD_VAD_WINDOW_GAP: f64 = 0.80;  // pack utterances into a window across pauses up to this
+const VOD_VAD_WINDOW_MAX: f64 = 10.0;  // target max window length (seconds)
+const VOD_VAD_WINDOW_PAD: f64 = 0.08;  // extra audio before/after a window
+
+fn silero_speech_spans(vad: &tinyasr::Vad, pcm: &[f32], base_t: f64, start: f64, end: f64) -> Vec<(f64, f64)> {
+    const CH: usize = 512; // silero_vad.onnx takes 512 samples (32 ms) at a time
+    let mut state = tinyasr::VadState::new();
+    let mut spans: Vec<(f64, f64)> = Vec::new();
+    let mut cur: Option<f64> = None;
+    let mut in_speech = false;
+    for (i, ch) in pcm.chunks_exact(CH).enumerate() {
+        let p = vad.chunk(&mut state, ch);
+        let on = p > 0.5 || (in_speech && p > 0.35);
+        let t0 = base_t + (i * CH) as f64 / 16_000.0;
+        let t1 = t0 + CH as f64 / 16_000.0;
+        if on && !in_speech {
+            cur = Some(t0);
+        } else if !on && in_speech {
+            if let Some(a) = cur.take() {
+                let (a, b) = (a.max(start), t1.min(end));
+                if b - a >= 0.05 { spans.push((a, b)); }
+            }
+        }
+        in_speech = on;
+    }
+    if let Some(a) = cur {
+        let end_t = base_t + (pcm.len() / CH * CH) as f64 / 16_000.0;
+        let (a, b) = (a.max(start), end_t.min(end));
+        if b - a >= 0.05 { spans.push((a, b)); }
+    }
+    spans
+}
+
+// Group VAD speech intervals into transcription windows: nearby spans form one utterance, utterances are packed
+// into windows separated by real pauses so every window's text is anchored to the audio it was decoded from.
+fn vad_speech_windows(spans: &[(f64, f64)], pause_merge: f64, gap_max: f64, max_len: f64) -> Vec<(f64, f64)> {
+    let mut sorted: Vec<(f64, f64)> = spans.iter().copied().filter(|(a, b)| *b > *a + 0.02).collect();
+    if sorted.is_empty() { return Vec::new(); }
+    sorted.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let mut utts: Vec<(f64, f64)> = Vec::new();
+    for (a, b) in sorted {
+        if let Some(last) = utts.last_mut() {
+            if a - last.1 < pause_merge {
+                last.1 = last.1.max(b);
+                continue;
+            }
+        }
+        utts.push((a, b));
+    }
+    let mut windows: Vec<(f64, f64)> = Vec::new();
+    for (a, b) in utts {
+        if let Some(w) = windows.last_mut() {
+            if a - w.1 <= gap_max && b - w.0 <= max_len {
+                w.1 = b;
+                continue;
+            }
+        }
+        windows.push((a, b));
+    }
+    windows
+}
+
+// Final caption list over a whole chunk: resolve overlaps introduced by window edges, cap each caption's
+// duration, and merge/extend very short captions so none flashes by.
+fn finalize_vod_captions(mut captions: Vec<(f64, f64, String)>) -> Vec<(f64, f64, String)> {
+    captions.retain(|(s, e, t)| *e > *s + 0.01 && !t.trim().is_empty());
+    captions.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut fixed: Vec<(f64, f64, String)> = Vec::new();
+    for (s, e, t) in captions {
+        if let Some(prev) = fixed.last() {
+            if s < prev.1 - 0.02 {
+                let s2 = prev.1;
+                if e <= s2 + 0.05 { continue; }
+                fixed.push((s2, e, t));
+                continue;
+            }
+        }
+        fixed.push((s, e, t));
+    }
+    for _ in 0..6 {
+        let mut changed = false;
+        let mut next: Vec<(f64, f64, String)> = Vec::new();
+        for (s, e, p) in fixed.into_iter() {
+            if e - s > VOD_MAX_CAPTION_SECS && caption_visible_len(&p) > 8 {
+                let (a, b) = split_text_in_two(&p);
+                if !b.is_empty() {
+                    let wa = caption_visible_len(&a).max(1) as f64;
+                    let wb = caption_visible_len(&b).max(1) as f64;
+                    let mid = s + (e - s) * (wa / (wa + wb));
+                    next.push((s, mid, a));
+                    next.push((mid, e, b));
+                    changed = true;
+                    continue;
+                }
+            }
+            next.push((s, e, p));
+        }
+        fixed = next;
+        if !changed { break; }
+    }
+    let merge_gap = 0.12_f64;
+    let mut i = 0usize;
+    while i < fixed.len() {
+        if fixed[i].1 - fixed[i].0 < VOD_MIN_CAPTION_SECS {
+            let cur_len = caption_visible_len(&fixed[i].2);
+            if i > 0 {
+                let gap = fixed[i].0 - fixed[i - 1].1;
+                let combined_dur = fixed[i].1 - fixed[i - 1].0;
+                if gap.abs() <= merge_gap && caption_visible_len(&fixed[i - 1].2) + cur_len <= VOD_MAX_CAPTION_CHARS
+                    && combined_dur <= VOD_MAX_CAPTION_SECS {
+                    let (s0, _, t0) = fixed.remove(i - 1);
+                    let (_, e1, t1) = fixed.remove(i - 1);
+                    fixed.insert(i - 1, (s0, e1, join_caption_text(&t0, &t1)));
+                    i = i.saturating_sub(1);
+                    continue;
+                }
+            }
+            if i + 1 < fixed.len() {
+                let gap = fixed[i + 1].0 - fixed[i].1;
+                let combined_dur = fixed[i + 1].1 - fixed[i].0;
+                if gap.abs() <= merge_gap && cur_len + caption_visible_len(&fixed[i + 1].2) <= VOD_MAX_CAPTION_CHARS
+                    && combined_dur <= VOD_MAX_CAPTION_SECS {
+                    let (s0, _, t0) = fixed.remove(i);
+                    let (_, e1, t1) = fixed.remove(i);
+                    fixed.insert(i, (s0, e1, join_caption_text(&t0, &t1)));
+                    continue;
+                }
+            }
+            let mut new_end = fixed[i].0 + VOD_MIN_CAPTION_SECS;
+            if i + 1 < fixed.len() {
+                new_end = new_end.min(fixed[i + 1].0 - 0.02).max(fixed[i].0 + 0.02);
+            }
+            fixed[i].1 = new_end;
+        }
+        i += 1;
+    }
+    let mut out: Vec<(f64, f64, String)> = Vec::new();
+    for (s, e, t) in fixed {
+        if let Some(prev) = out.last() {
+            if s < prev.1 - 0.02 { continue; }
+        }
+        if e > s + 0.01 { out.push((s, e, t)); }
+    }
+    out
+}
+
+fn is_match_char(c: char) -> bool {
+    !c.is_whitespace()
+        && !matches!(c, '、' | '。' | '，' | ',' | '．' | '.' | '！' | '？' | '!' | '?' | '…' | '「' | '」' | '『' | '』' | '（' | '）' | '(' | ')' | '・' | 'ー' | '〜' | '~')
+}
+
+fn norm_match_chars(s: &str) -> Vec<char> {
+    s.chars().filter(|c| is_match_char(*c)).flat_map(|c| c.to_lowercase()).collect()
+}
+
+fn lcs_len(a: &[char], b: &[char]) -> usize {
+    let mut prev = vec![0usize; b.len() + 1];
+    let mut cur = vec![0usize; b.len() + 1];
+    for &ca in a {
+        cur[0] = 0;
+        for (j, &cb) in b.iter().enumerate() {
+            cur[j + 1] = if ca == cb { prev[j] + 1 } else { cur[j].max(prev[j + 1]) };
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+fn caption_sim(a: &[char], b: &[char]) -> f64 {
+    2.0 * lcs_len(a, b) as f64 / (a.len() + b.len()).max(1) as f64
+}
+
+fn interval_union_len(mut iv: Vec<(f64, f64)>) -> f64 {
+    iv.retain(|(a, b)| *b > *a);
+    iv.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let mut total = 0.0;
+    let mut cur: Option<(f64, f64)> = None;
+    for (a, b) in iv {
+        match cur {
+            Some((ca, cb)) if a <= cb + 1e-6 => cur = Some((ca, cb.max(b))),
+            Some((ca, cb)) => {
+                total += cb - ca;
+                cur = Some((a, b));
+            }
+            None => cur = Some((a, b)),
+        }
+    }
+    if let Some((ca, cb)) = cur {
+        total += cb - ca;
+    }
+    total
+}
+
+// Merge the windowed pass (primary: accurate timing) with the whole-chunk pass (secondary: phrases the
+// short windows missed). A secondary caption is dropped when the primary pass already covers its text
+// nearby or primary captions already occupy its time.
+fn merge_caption_passes(primary: Vec<(f64, f64, String)>, secondary: Vec<(f64, f64, String)>) -> Vec<(f64, f64, String)> {
+    let p_norm: Vec<Vec<char>> = primary.iter().map(|c| norm_match_chars(&c.2)).collect();
+    let mut kept = primary.clone();
+    for (a, b, t) in secondary {
+        let an = norm_match_chars(&t);
+        if an.is_empty() {
+            continue;
+        }
+        let mut near: Vec<&(f64, f64, String)> = primary.iter().filter(|(ps, pe, _)| *pe > a - 5.0 && *ps < b + 5.0).collect();
+        near.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let comb: Vec<char> = near.iter().flat_map(|c| norm_match_chars(&c.2)).collect();
+        let cov = lcs_len(&an, &comb) as f64 / an.len() as f64;
+        let best = p_norm.iter().map(|pn| caption_sim(&an, pn)).fold(0.0, f64::max);
+        if cov >= 0.55 || best >= 0.60 {
+            continue;
+        }
+        let overlaps: Vec<&(f64, f64, String)> = primary.iter().filter(|(ps, pe, _)| b.min(*pe) - a.max(*ps) > 0.15).collect();
+        if !overlaps.is_empty() {
+            let mut similar = false;
+            let mut occ: Vec<(f64, f64)> = Vec::new();
+            for (os, oe, ot) in overlaps {
+                let on = norm_match_chars(ot);
+                if caption_sim(&an, &on) >= 0.45 {
+                    similar = true;
+                    break;
+                }
+                occ.push((a.max(*os), b.min(*oe)));
+            }
+            if similar || interval_union_len(occ) > 0.5 * (b - a) {
+                continue;
+            }
+        }
+        kept.push((a, b, t));
+    }
+    kept.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let mut out: Vec<(f64, f64, String)> = Vec::new();
+    for (a, b, t) in kept {
+        if let Some(prev) = out.last() {
+            if a < prev.1 - 0.02 {
+                let a2 = prev.1;
+                if b <= a2 + 0.05 {
+                    continue;
+                }
+                out.push((a2, b, t));
+                continue;
+            }
+        }
+        out.push((a, b, t));
+    }
+    out
+}
+
+// Remove text a window repeated from the end of the previous caption (its pre-roll context).
+fn trim_dup_prefix(prev: &str, cur: &str) -> String {
+    let p = norm_match_chars(prev);
+    let mut pairs: Vec<(usize, char)> = Vec::new();
+    for (idx, c) in cur.char_indices() {
+        if is_match_char(c) {
+            if let Some(lc) = c.to_lowercase().next() {
+                pairs.push((idx, lc));
+            }
+        }
+    }
+    let cnorm: Vec<char> = pairs.iter().map(|x| x.1).collect();
+    let max_l = p.len().min(cnorm.len()).min(12);
+    for l in (2..=max_l).rev() {
+        if p[p.len() - l..] == cnorm[..l] {
+            let (idx, _) = pairs[l - 1];
+            let cut = idx + cur[idx..].chars().next().map(|c| c.len_utf8()).unwrap_or(0);
+            let rest = cur[cut..].trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '、' | ',' | '，'));
+            if !rest.is_empty() {
+                return rest.to_string();
+            }
+        }
+    }
+    cur.to_string()
+}
+
+// A Japanese model occasionally hallucinates a short Latin-only phrase on noisy audio ("Who talked about?").
+fn is_latin_only_hallucination(text: &str) -> bool {
+    let has_ja = text.chars().any(|c| ('\u{3040}'..='\u{30FF}').contains(&c) || ('\u{4E00}'..='\u{9FFF}').contains(&c));
+    if has_ja {
+        return false;
+    }
+    text.split_whitespace().count() >= 2 && text.chars().any(|c| c.is_ascii_alphabetic())
+}
+
 fn vod_transcribe_blocking(
     path: &PathBuf,
     start: f64,
@@ -1159,6 +1445,7 @@ fn vod_transcribe_blocking(
     beam: usize,
     models: &[&'static ModelEntry],
     lid_model: Option<&lid::Model>,
+    vad: Option<&tinyasr::Vad>,
     default_lang: &str,
 ) -> Result<Value, (StatusCode, String)> {
     let t_all = Instant::now();
@@ -1204,113 +1491,112 @@ fn vod_transcribe_blocking(
     };
     let entry = models.iter().copied().find(|m| m.has_lang(&lang))
         .ok_or((StatusCode::BAD_REQUEST, format!("No model available for language {lang}")))?;
-    // Recorded audio: use the full-context Transcription pass (sentence pieces cut at pauses, accurate
-    // per-word timestamps, max 20 s per piece). The live streaming Session merges long stretches into a
-    // single commit, which made VOD subtitles drift away from the spoken audio.
-    let mut tr = tinyasr::Transcription::new(&entry.models, &lang, beam.clamp(1, 16))
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    let mut segments: Vec<Value> = Vec::new();
+    // Recorded audio: full-context Transcription, run on short speech-anchored windows found by Silero VAD
+    // instead of one 60 s pass. Long passes drift when the recognizer skips a phrase inside a piece (the
+    // remaining text is then spread over speech it does not cover); separate windows keep each caption tied
+    // to the audio it was decoded from and recover phrases long passes miss.
     let env = energy_envelope(&pcm);
-    let push_words = |ws: Vec<Word>, segments: &mut Vec<Value>| {
-        let text = join_words(&ws);
-        if text.trim().is_empty() { return; }
-        let st = ws.first().map(|w| w.start as f64).unwrap_or(0.0) + extract_start;
-        let en = ws.last().map(|w| w.end as f64).unwrap_or(0.0) + extract_start;
-        if en <= start - 0.05 || st >= end { return; }
-        // Long pieces (several sentences / a very long sentence) are split into caption-sized parts
-        // (sentence punctuation first, then commas/spaces or a 44-char cap) so one subtitle never covers
-        // 8-10 s or wraps into a wall of text. Time is divided by visible character count and snapped
-        // onto the nearest real pause in the audio envelope.
-        let parts = split_caption_parts(&text);
-        let total_w: f64 = parts.iter().map(|p| caption_visible_len(p).max(1) as f64).sum::<f64>().max(1.0);
-        let mut acc = 0.0_f64;
-        let mut prev_t = st;
-        let mut timed: Vec<(f64, f64, String)> = Vec::new();
-        for (i, part) in parts.iter().enumerate() {
-            let w = caption_visible_len(part).max(1) as f64;
-            acc += w;
-            let last = i + 1 == parts.len();
-            let mut t_end = if last { en } else { st + (en - st) * (acc / total_w) };
-            if !last {
-                let lo_t = prev_t + 0.3;
-                let hi_t = (en - 0.3).max(lo_t);
-                t_end = snap_to_pause(&env, t_end, lo_t, hi_t, extract_start);
-                if t_end < lo_t { t_end = lo_t; }
-                if t_end > hi_t { t_end = hi_t; }
-                t_end = t_end.max(prev_t + 0.05).min(en - 0.05);
-            }
-            if t_end > prev_t {
-                timed.push((prev_t, t_end, part.clone()));
-            }
-            prev_t = t_end;
-        }
-
-        // (1) duration cap: a caption still longer than VOD_MAX_CAPTION_SECS (slow speech / long pauses)
-        // is split in half (at a natural break when possible) with time divided by visible character count.
-        for _ in 0..6 {
-            let mut changed = false;
-            let mut next: Vec<(f64, f64, String)> = Vec::new();
-            for (s, e, p) in timed.into_iter() {
-                if e - s > VOD_MAX_CAPTION_SECS && caption_visible_len(&p) > 8 {
-                    let (a, b) = split_text_in_two(&p);
-                    if !b.is_empty() {
-                        let wa = caption_visible_len(&a).max(1) as f64;
-                        let wb = caption_visible_len(&b).max(1) as f64;
-                        let mid = s + (e - s) * (wa / (wa + wb));
-                        next.push((s, mid, a));
-                        next.push((mid, e, b));
-                        changed = true;
-                        continue;
-                    }
+    let mut raw_caps: Vec<(f64, f64, String)> = Vec::new();
+    let finalized;
+    {
+        let push_piece = |ws: Vec<Word>, base_t: f64, win_start: f64, win_end: f64, out: &mut Vec<(f64, f64, String)>| {
+            let text = join_words(&ws);
+            if text.trim().is_empty() { return; }
+            let st0 = ws.first().map(|w| w.start as f64).unwrap_or(0.0) + base_t;
+            let en0 = ws.last().map(|w| w.end as f64).unwrap_or(0.0) + base_t;
+            if en0 <= win_start - 0.05 || st0 >= win_end { return; }
+            let st = st0.max(win_start);
+            let en = en0.min(win_end);
+            if en - st < 0.05 { return; }
+            // Split long pieces into caption-sized parts (sentence punctuation first, then commas / 44-char cap);
+            // time is divided by visible character count and snapped onto the nearest pause in the audio.
+            let parts = split_caption_parts(&text);
+            let total_w: f64 = parts.iter().map(|p| caption_visible_len(p).max(1) as f64).sum::<f64>().max(1.0);
+            let mut acc = 0.0_f64;
+            let mut prev_t = st;
+            for (i, part) in parts.iter().enumerate() {
+                let w = caption_visible_len(part).max(1) as f64;
+                acc += w;
+                let last = i + 1 == parts.len();
+                let mut t_end = if last { en } else { st + (en - st) * (acc / total_w) };
+                if !last {
+                    let lo_t = prev_t + 0.3;
+                    let hi_t = (en - 0.3).max(lo_t);
+                    t_end = snap_to_pause(&env, t_end, lo_t, hi_t, extract_start);
+                    if t_end < lo_t { t_end = lo_t; }
+                    if t_end > hi_t { t_end = hi_t; }
+                    t_end = t_end.max(prev_t + 0.05).min(en - 0.05);
                 }
-                next.push((s, e, p));
-            }
-            timed = next;
-            if !changed { break; }
-        }
-
-        // (2) minimum display time: merge a very short caption (e.g. a 0.04 s "はい。") into a neighbour
-        // when the combined text still fits the char cap, otherwise extend it to VOD_MIN_CAPTION_SECS.
-        let mut idx = 0usize;
-        while idx < timed.len() {
-            if timed[idx].1 - timed[idx].0 < VOD_MIN_CAPTION_SECS {
-                let cur_len = caption_visible_len(&timed[idx].2);
-                if idx > 0 && caption_visible_len(&timed[idx - 1].2) + cur_len <= VOD_MAX_CAPTION_CHARS {
-                    let (s0, _, t0) = timed.remove(idx - 1);
-                    let (_, e1, t1) = timed.remove(idx - 1);
-                    timed.insert(idx - 1, (s0, e1, join_caption_text(&t0, &t1)));
-                    continue;
+                if t_end > prev_t {
+                    out.push((prev_t, t_end, part.clone()));
                 }
-                if idx + 1 < timed.len() && cur_len + caption_visible_len(&timed[idx + 1].2) <= VOD_MAX_CAPTION_CHARS {
-                    let (s0, _, t0) = timed.remove(idx);
-                    let (_, e1, t1) = timed.remove(idx);
-                    timed.insert(idx, (s0, e1, join_caption_text(&t0, &t1)));
-                    continue;
+                prev_t = t_end;
+            }
+        };
+        let run_window = |a: f64, b: f64, out: &mut Vec<(f64, f64, String)>| -> Result<(), (StatusCode, String)> {
+            let (sub_start_t, win_start) = if a <= start + 0.05 {
+                (extract_start, start)
+            } else {
+                ((a - 2.0).max(extract_start), a)
+            };
+            let sub_end_t = (b + VOD_VAD_WINDOW_PAD).min(end);
+            let s0 = ((sub_start_t - extract_start) * 16_000.0).round().max(0.0) as usize;
+            let s1 = (((sub_end_t - extract_start) * 16_000.0).round().max(0.0) as usize).min(pcm.len());
+            if s1 <= s0 + 160 { return Ok(()); }
+            let slice = &pcm[s0..s1];
+            let base_t = extract_start + s0 as f64 / 16_000.0;
+            let win_end = b.min(end);
+            let mut tr = tinyasr::Transcription::new(&entry.models, &lang, beam.clamp(1, 16))
+                .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+            for ch in slice.chunks(16_000) {
+                tr.push(ch);
+                while let Some(ws) = tr.next() {
+                    push_piece(ws, base_t, win_start, win_end, out);
                 }
-                timed[idx].1 = timed[idx].0 + VOD_MIN_CAPTION_SECS;
             }
-            idx += 1;
-        }
-
-        for (s, e, part) in timed {
-            if e > s + 0.01 {
-                segments.push(json!({
-                    "start": (s.max(0.0) * 1000.0).round() / 1000.0,
-                    "end": (e.max(0.0) * 1000.0).round() / 1000.0,
-                    "text": part
-                }));
+            tr.finish();
+            while let Some(ws) = tr.next() {
+                push_piece(ws, base_t, win_start, win_end, out);
+            }
+            Ok(())
+        };
+        let spans = match vad {
+            Some(v) if !pcm.is_empty() => silero_speech_spans(v, &pcm, extract_start, start, end),
+            _ => Vec::new(),
+        };
+        let windows = vad_speech_windows(&spans, VOD_VAD_PAUSE_MERGE, VOD_VAD_WINDOW_GAP, VOD_VAD_WINDOW_MAX);
+        if !windows.is_empty() {
+            for (a, b) in &windows {
+                run_window(*a, *b, &mut raw_caps)?;
             }
         }
-    };
-    for ch in pcm.chunks(16_000) {
-        tr.push(ch);
-        while let Some(ws) = tr.next() {
-            push_words(ws, &mut segments);
-        }
+        // The whole-chunk pass fills phrases the short windows missed; windows keep their better timing.
+        let mut base_caps: Vec<(f64, f64, String)> = Vec::new();
+        run_window(start, end, &mut base_caps)?;
+        finalized = if windows.is_empty() {
+            finalize_vod_captions(base_caps)
+        } else {
+            let win_caps = finalize_vod_captions(std::mem::take(&mut raw_caps));
+            let base_final = finalize_vod_captions(base_caps);
+            finalize_vod_captions(merge_caption_passes(win_caps, base_final))
+        };
     }
-    tr.finish();
-    while let Some(ws) = tr.next() {
-        push_words(ws, &mut segments);
+    let mut finalized = finalized;
+    if lang == "ja" || lang.starts_with("ja-") {
+        finalized.retain(|(_, _, t)| !is_latin_only_hallucination(t));
+    }
+    for i in 1..finalized.len() {
+        let prev = finalized[i - 1].2.clone();
+        let cur = finalized[i].2.clone();
+        finalized[i].2 = trim_dup_prefix(&prev, &cur);
+    }
+    let mut segments: Vec<Value> = Vec::with_capacity(finalized.len());
+    for (s, e, part) in finalized {
+        segments.push(json!({
+            "start": (s.max(0.0) * 1000.0).round() / 1000.0,
+            "end": (e.max(0.0001) * 1000.0).round() / 1000.0,
+            "text": part
+        }));
     }
     segments.sort_by(|a, b| a["start"].as_f64().unwrap_or(0.0).total_cmp(&b["start"].as_f64().unwrap_or(0.0)));
     Ok(json!({
@@ -1341,9 +1627,10 @@ async fn vod_transcribe_handler(State(st): State<AppState>, Json(req): Json<VodT
     let beam = req.beam.unwrap_or(6);
     let models = registry_snapshot(&st.models);
     let lid = st.lid_model.clone();
+    let vad = st.vad.clone();
     let default_lang = st.default_lang.clone();
     let r = tokio::task::spawn_blocking(move || {
-        vod_transcribe_blocking(&path, start, end, &lang_req, beam, &models, lid.as_deref(), &default_lang)
+        vod_transcribe_blocking(&path, start, end, &lang_req, beam, &models, lid.as_deref(), vad.as_deref(), &default_lang)
     }).await;
     match r {
         Ok(Ok(v)) => Json(v).into_response(),
@@ -1888,6 +2175,10 @@ async fn run(cfg: Config) -> Result<(), String> {
     let langs = primary_lang_codes(&entries, &default_lang);
     // Optional spoken-language ID model for the "auto" source mode.
     let vad_bytes = std::fs::read(&vad_path).map_err(|e| format!("Failed to read silero_vad.onnx: {e}"))?;
+    let vod_vad: Option<Arc<tinyasr::Vad>> = match tinyasr::Vad::from_onnx(&vad_bytes) {
+        Ok(v) => Some(Arc::new(v)),
+        Err(e) => { eprintln!("  VOD VAD unavailable: {e} (falling back to whole-chunk transcription)"); None }
+    };
     let lid_model = match std::fs::read(models_dir.join("tinylid.bin")) {
         Ok(bytes) => match lid::Model::from_bytes(&bytes) {
             Ok(mut m) => {
@@ -1956,6 +2247,7 @@ async fn run(cfg: Config) -> Result<(), String> {
         models: registry,
         models_dir,
         vad_path,
+        vad: vod_vad,
         lid_model,
         audio_pending: pending,
         dropped_chunks: dropped,
@@ -2085,5 +2377,62 @@ mod tests {
         assert!(!a.contains('可'), "a should not cut inside the kanji word: {a}");
         assert_eq!(join_caption_text("はい。", "そう。"), "はい。そう。");
         assert_eq!(join_caption_text("hello", "world"), "hello world");
+    }
+
+    #[test]
+    fn speech_windows_merge_near_spans_and_pack() {
+        let spans = [(1.0, 1.4), (1.5, 1.9), (3.0, 3.6), (4.1, 4.5), (8.0, 8.4)];
+        // 1.0-1.9 is one utterance (gap 0.1 < 0.3); 3.0-3.6 and 4.1-4.5 pack together (gap 0.5 <= 0.8);
+        // gap 1.1 > 0.8 starts a new window at 8.0.
+        let w = vad_speech_windows(&spans, 0.30, 0.80, 10.0);
+        assert_eq!(w, vec![(1.0, 1.9), (3.0, 4.5), (8.0, 8.4)]);
+        let packed = vad_speech_windows(&[(1.0, 1.9), (2.5, 2.9)], 0.30, 0.80, 10.0);
+        assert_eq!(packed, vec![(1.0, 2.9)]);
+        assert!(vad_speech_windows(&[], 0.30, 0.80, 10.0).is_empty());
+    }
+
+    #[test]
+    fn finalize_captions_caps_duration_and_removes_flashes() {
+        // 8 s caption gets split; a 0.1 s caption is extended without overlapping the next one.
+        let caps = vec![
+            (1.0, 9.0, "長い文章がここにあります。".to_string()),
+            (9.05, 9.15, "えっ?".to_string()),
+            (9.3, 10.2, "次です。".to_string()),
+        ];
+        let out = finalize_vod_captions(caps);
+        assert!(out.iter().all(|(s, e, _)| *e - *s <= VOD_MAX_CAPTION_SECS + 0.001));
+        assert!(out.iter().all(|(s, e, _)| *e - *s >= VOD_MIN_CAPTION_SECS - 0.001 || (*s - *e).abs() < 1e-6));
+        for w in out.windows(2) {
+            assert!(w[1].0 >= w[0].1 - 1e-6, "overlap: {:?}", w);
+        }
+        // Two small adjacent captions merge when their combined text fits the char cap.
+        let merged = finalize_vod_captions(vec![
+            (1.0, 1.1, "はい。".to_string()),
+            (1.12, 1.3, "そう。".to_string()),
+        ]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].2, "はい。そう。");
+    }
+
+    #[test]
+    fn merge_passes_drops_duplicate_and_keeps_missing_phrase() {
+        let win = vec![(10.0, 12.0, "今日は先にピノコに変身のPVと。".to_string())];
+        let base = vec![
+            (10.0, 12.0, "今日は先にピノコに変身のPVと。".to_string()), // covered -> dropped
+            (20.0, 22.0, "全然まだまだ取ってないやつがあるかも。".to_string()), // missing from windows -> kept
+        ];
+        let m = merge_caption_passes(win, base);
+        assert_eq!(m.len(), 2);
+        assert!(m.iter().any(|(_, _, t)| t.contains("全然まだまだ")));
+        assert_eq!(m.iter().filter(|(_, _, t)| t.contains("ピノコ")).count(), 1);
+    }
+
+    #[test]
+    fn duplicate_prefix_and_latin_hallucination_are_cleaned() {
+        assert_eq!(trim_dup_prefix("ちょっと待ってね、こうして。", "こうしてこれで進める"), "これで進める");
+        assert_eq!(trim_dup_prefix("これは関係ない", "全く別の文"), "全く別の文");
+        assert!(is_latin_only_hallucination("Who talked about?"));
+        assert!(!is_latin_only_hallucination("YouTubeを見る"));
+        assert!(!is_latin_only_hallucination("YouTube"));
     }
 }

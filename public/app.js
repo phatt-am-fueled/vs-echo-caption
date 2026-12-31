@@ -845,7 +845,10 @@
         if (!v || v.status !== 'done') vod.chunks.delete(k);
       }
     }
+    const duration = Number(vod.duration) || 0;
     const now = Math.max(0, Number(t) || 0);
+    // At the very end of the file no chunk can start there: a zero-length request would be rejected by the server.
+    if (now >= duration - 0.05) { updateVodStatus(); return; }
     const cs = vodChunkStart(now);
     const currentEntry = vod.chunks.get(cs);
     const currentLoaded = currentEntry && currentEntry.status === 'done';
@@ -855,6 +858,7 @@
     const lastStart = vodChunkStart(Math.max(now, targetEnd - 0.5));
     let added = false;
     for (let s = cs; s <= lastStart; s += VOD_CHUNK) {
+      if (s >= duration - 0.05) continue;
       const entry = vod.chunks.get(s);
       if (entry && entry.status === 'done') continue;
       if (vod.loadingStart === s || vod.queue.includes(s)) continue;
@@ -900,11 +904,12 @@
     const start = vod.queue.shift();
     if (start === undefined) { updateVodStatus(); return; }
     if (vod.chunks.get(start) && vod.chunks.get(start).status === 'done') { processVodQueue(); return; }
-    vod.busy = true;
-    vod.loadingStart = start;
     const epoch = vod.epoch;
     const currentVod = vod;
     const end = Math.min(currentVod.duration, start + VOD_CHUNK);
+    if (!(end > start + 0.05)) { processVodQueue(); return; }
+    vod.busy = true;
+    vod.loadingStart = start;
     updateVodStatus();
     try {
       const res = await fetch('/api/vod/transcribe', {
