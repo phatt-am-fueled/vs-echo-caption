@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#13151c">
+<meta name="theme-color" content="#111520">
 <title>VS Echo Caption — Live Thai/English captions for YouTube / Twitch</title>
 <meta name="description" content="On-device multilingual speech recognition and live Thai/English subtitle translation for YouTube, Twitch streams and local video/audio files.">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='26' fill='%236366f1'/><path d='M22 50h6M36 34v32M50 24v52M64 32v36M78 45v10' stroke='white' stroke-width='9' stroke-linecap='round'/></svg>">
@@ -25,8 +25,6 @@
     </div>
   </div>
   <div class="top-actions">
-    <button id="topPipBtn" class="hbtn" type="button" title="Floating subtitle window (Picture-in-Picture)">Float</button>
-    <button id="topTheaterBtn" class="hbtn" type="button" title="Hide / show video">Subs only</button>
     <div id="asrPill" class="pill loading" role="status" aria-live="polite"><span class="dot"></span><span id="asrText">Loading…</span></div>
   </div>
 </header>
@@ -95,7 +93,7 @@
           <div class="meter" aria-label="Captured audio level">
             <div class="meter-head"><span>Audio level</span><span id="meterDb">—</span></div>
             <div class="meter-track"><div id="meterFill" class="meter-fill"></div></div>
-            <div id="meterState" class="meter-state">Start captions to see the audio level</div>
+            <div id="meterState" class="meter-state"></div>
           </div>
         </div>
         <div class="pane-section">
