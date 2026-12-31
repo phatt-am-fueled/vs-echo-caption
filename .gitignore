@@ -1,0 +1,19 @@
+# Dependencies / build outputs
+node_modules/
+native/target/
+
+# OS / editor / logs
+.DS_Store
+*.log
+
+# Downloaded model & runtime assets (fetch with ./scripts/setup-assets.sh)
+public/models/*
+!public/models/.gitkeep
+public/vendor/*.wasm
+!public/vendor/.gitkeep
+
+# Local runtime state / temporary files
+public/models/.models-state.json
+*.part
+.upload-*
+.download-*

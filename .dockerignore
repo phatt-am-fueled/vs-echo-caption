@@ -1,0 +1,11 @@
+.git
+node_modules
+native/target
+**/.DS_Store
+*.log
+docs
+README.md
+server.mjs
+start.sh
+package.json
+scripts

@@ -1,0 +1,13 @@
+services:
+  vs-echo-caption:
+    build: .
+    image: vs-echo-caption:latest
+    container_name: vs-echo-caption
+    ports:
+      - "127.0.0.1:8787:8787"   # เปิดจากเครื่องนี้เท่านั้น; เปลี่ยนเป็น "8787:8787" ถ้าต้องการให้เครื่องอื่นในวงแลนเข้าได้
+    environment:
+      - TINYASR_THREADS=4        # จำนวนเธรดของ tinyasr (ปรับได้ตาม CPU)
+      # - TINYASR_BEAM=4
+    volumes:
+      - ./public:/app/public:rw  # แก้ไฟล์หน้าเว็บได้ทันที + อัปโหลด/ลบโมเดลผ่านหน้าเว็บได้ (public/models)
+    restart: unless-stopped

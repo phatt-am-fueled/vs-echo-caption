@@ -1,0 +1,18 @@
+{
+  "name": "vs-echo-caption",
+  "version": "1.1.0",
+  "private": true,
+  "description": "VS Echo Caption — real-time multilingual subtitles, rolling VOD pre-translation and local model management for YouTube/Twitch streams and local files (Rust native + WASM fallback)",
+  "type": "module",
+  "engines": { "node": ">=20.3" },
+  "scripts": {
+    "start": "bash start.sh",
+    "start:wasm": "bash scripts/setup-assets.sh && node server.mjs --open",
+    "serve:wasm": "node server.mjs",
+    "build:rust": "cargo build --release --manifest-path native/Cargo.toml",
+    "bench": "cargo build --release --manifest-path native/Cargo.toml && ./native/target/release/bench",
+    "setup": "bash scripts/setup-assets.sh",
+    "test:asr": "node scripts/test-asr.mjs",
+    "test:rust": "cargo test --release --manifest-path native/Cargo.toml"
+  }
+}

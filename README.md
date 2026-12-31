@@ -5,7 +5,17 @@
 
 Default ASR: [tinyasr](https://github.com/dkaraush/tinyasr) (Apache-2.0). Model-agnostic by design — languages and models can be swapped from the UI.
 
-![Screenshot](docs/screenshot.png)
+## Screenshots
+
+> Demo video: **Big Buck Bunny** — © Blender Foundation, licensed under Creative Commons Attribution 3.0 (CC-BY 3.0), used via its public YouTube URL `https://www.youtube.com/watch?v=aqz-KE-bpKQ`. Subtitles shown are generated from sample audio.
+
+| Live YouTube example + subtitles | Transcript drawer | Local VOD · rolling look-ahead |
+|:---:|:---:|:---:|
+| ![Live YouTube example with subtitles](docs/screenshots/01-live-youtube.png) | ![Transcript drawer](docs/screenshots/02-transcript.png) | ![Local VOD rolling look-ahead](docs/screenshots/03-vod-rolling.png) |
+
+| Model manager | Missing model warning + Download | Subtitles-only view |
+|:---:|:---:|:---:|
+| ![Model manager](docs/screenshots/04-model-manager.png) | ![Missing model warning](docs/screenshots/05-missing-model.png) | ![Subtitles-only view](docs/screenshots/06-subtitles-only.png) |
 
 ## Features
 
@@ -24,6 +34,9 @@ Default ASR: [tinyasr](https://github.com/dkaraush/tinyasr) (Apache-2.0). Model-
 ### Docker (recommended)
 
 ```bash
+git clone git@github.com:phatt-am-fueled/vs-echo-caption.git
+cd vs-echo-caption
+./scripts/setup-assets.sh   # download WASM runtime + base models (~80 MB; required)
 docker compose up -d --build
 # open http://localhost:8787
 ```
@@ -33,7 +46,8 @@ The Docker image includes `ffmpeg` (needed for VOD). `./public` is mounted read-
 ### Local (Rust)
 
 ```bash
-npm start          # or ./start.sh — builds Rust if needed, then serves on :8787
+./scripts/setup-assets.sh   # download WASM runtime + base models (~80 MB; required)
+npm start                   # or ./start.sh — builds Rust if needed, then serves on :8787
 ```
 
 Requires Rust; VOD mode also requires `ffmpeg` on your machine.
@@ -41,7 +55,7 @@ Requires Rust; VOD mode also requires `ffmpeg` on your machine.
 ### WASM fallback
 
 ```bash
-npm run start:wasm
+npm run start:wasm   # also runs ./scripts/setup-assets.sh automatically
 ```
 
 ## How to use
