@@ -851,6 +851,7 @@
         if (frame && frame.getAttribute('src')) { frame.hidden = false; placeholder.hidden = true; }
         else { frame.hidden = true; placeholder.hidden = false; }
       }
+      updateUrlClear();
     }
   }
 
@@ -880,6 +881,7 @@
     placeholder.hidden = true;
     document.body.classList.add('vod-mode');
     setContentType('local-file');
+    updateUrlClear();
     vod = { id: '', url: url, duration: 0, chunks: new Map(), queue: [], busy: false, epoch: 0, active: true, trCache: new Map(), loadingStart: null };
     localVideo.load();
     setVodStatus('Uploading file…');
@@ -1348,7 +1350,9 @@
   }
 
   function updateUrlClear() {
-    if (clearUrlBtn) clearUrlBtn.hidden = !urlInput.value;
+    if (!clearUrlBtn) return;
+    const hasPlayer = !!currentSource || (vod && vod.active) || !localVideo.hidden;
+    clearUrlBtn.hidden = !urlInput.value && !hasPlayer;
   }
 
   function clearUrlField() {
@@ -1356,6 +1360,23 @@
     urlError.hidden = true;
     urlError.textContent = '';
     try { localStorage.removeItem('tas.url'); } catch (e) {}
+    currentSource = null;
+    if (vod && vod.active) {
+      stopVod(true);
+    } else {
+      localVideo.pause();
+      localVideo.hidden = true;
+    }
+    frame.hidden = true;
+    frame.removeAttribute('src');
+    placeholder.hidden = false;
+    siteLink.hidden = true;
+    siteLink.removeAttribute('href');
+    clearCaptions();
+    detectedLang.hidden = true;
+    detectedLang.textContent = '';
+    setMsg('');
+    setContentType('none');
     updateUrlClear();
     urlInput.focus();
   }
