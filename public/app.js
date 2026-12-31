@@ -14,9 +14,9 @@
   if (typeof settings.to !== 'string' || !TARGET_RE.test(settings.to)) settings.to = 'th';
   const CONTENT_META = {
     none: { label: 'Not specified', mode: '—', cls: '' },
-    'youtube-video': { label: 'YouTube Video', mode: 'High accuracy · beam 6 · sentence-only translation', cls: 'hq' },
+    'youtube-video': { label: 'YouTube Video', mode: 'High accuracy · beam 6 · live preview + final translation', cls: 'hq' },
     'youtube-stream': { label: 'YouTube Live Stream', mode: 'Live realtime · preview + sentence translation', cls: 'live' },
-    'twitch-video': { label: 'Twitch VOD', mode: 'High accuracy · beam 6 · sentence-only translation', cls: 'hq' },
+    'twitch-video': { label: 'Twitch VOD', mode: 'High accuracy · beam 6 · live preview + final translation', cls: 'hq' },
     'twitch-stream': { label: 'Twitch Live Stream', mode: 'Live realtime · preview + sentence translation', cls: 'live' },
     'local-file': { label: 'Local File', mode: 'High accuracy · 3-min rolling look-ahead', cls: 'hq' }
   };
@@ -250,7 +250,8 @@
   }
 
   function maybeTranslateLive() {
-    if (isHighQualityMode()) return; // high-quality content (video/local file): wait for the finalized sentence, no live preview translation
+    // High-quality video content also gets the live preview translation so captions show within ~1 s of speech
+    // (and right after a seek); the finalized sentence is still re-translated with beam 6 + retries.
     if (!settings.translate || !live || partialAbort) return;
     const now = performance.now();
     const wait = Math.max(PARTIAL_MIN_GAP - (now - lastPartialAt), partialBackoffUntil - now);
@@ -1704,11 +1705,6 @@
     } else {
       clearTimeout(partialTimer); partialTimer = 0;
       if (partialAbort) { partialAbort.abort(); partialAbort = null; }
-    }
-    if (isHighQualityMode()) {
-      clearTimeout(partialTimer); partialTimer = 0;
-      if (partialAbort) { partialAbort.abort(); partialAbort = null; }
-      if (live) live.th = '';
     }
     renderSubs(); renderTranscript();
   }

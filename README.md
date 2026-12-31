@@ -24,7 +24,7 @@ Default ASR: [tinyasr](https://github.com/dkaraush/tinyasr) (Apache-2.0). Model-
 - **Auto source detection** — optional `Auto` mode using `tinylid` to detect the spoken language and load the matching model.
 - **Live tab capture** — captures paid/free YouTube or Twitch audio from a browser tab (Chrome/Edge `getDisplayMedia`), with live preview translation, finalized sentence translation, bounded audio queue (10 s backpressure), and WebSocket auto-reconnect.
 - **Local VOD mode** — open a local video/audio file with translated captions, 3-minute rolling look-ahead pre-translation, and seek-aware queueing.
-- **Automatic quality modes** — video/local files use high-accuracy mode (`beam 6`, finalized sentences only, more retries); live streams use low-latency realtime mode.
+- **Automatic quality modes** — video content uses high-accuracy mode (`beam 6`, more retries) with a live preview translation so captions appear quickly and after seeks, while finalized sentences are re-translated accurately; live streams use low-latency realtime mode.
 - **Subtitle tools** — draggable subtitle overlay (position saved), fullscreen, Picture-in-Picture floating subtitles, subtitle-only layout, adjustable size/opacity, transcript drawer, copy all.
 - **Model manager (UI)** — enable/disable models without restarting, upload local `.tzf`/`.tzf.gz` files, download missing models with one click, or delete model files.
 - **Rust native backend** — Rust/axum server over WebSocket for real-time ASR and local translation proxy.
@@ -53,10 +53,10 @@ The Docker image includes `ffmpeg` (needed for VOD). `./public` is mounted read-
 
 | Content | Badge | Mode |
 |---|---|---|
-| YouTube watch / youtu.be / shorts | YouTube Video | High accuracy · beam 6 · sentence-only translation |
+| YouTube watch / youtu.be / shorts | YouTube Video | High accuracy · beam 6 · live preview + final translation |
 | YouTube `/live/` link | YouTube Live Stream | Live realtime · preview + sentence translation |
 | Twitch channel | Twitch Live Stream | Live realtime · preview + sentence translation |
-| Twitch VOD | Twitch VOD | High accuracy · beam 6 · sentence-only translation |
+| Twitch VOD | Twitch VOD | High accuracy · beam 6 · live preview + final translation |
 | Local file | Local File | High accuracy · 3-minute rolling look-ahead VOD |
 
 ## Models and data
