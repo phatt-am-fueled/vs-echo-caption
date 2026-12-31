@@ -117,7 +117,16 @@
   // ---------- small UI helpers ----------
   function setAsr(state, text) {
     asrPill.className = 'pill ' + state;
-    asrText.textContent = text;
+    const m = /^(.*?)(\d+\s*ms)$/.exec(text);
+    if (m) {
+      asrText.textContent = m[1];
+      const ms = document.createElement('span');
+      ms.className = 'pill-ms';
+      ms.textContent = m[2];
+      asrText.appendChild(ms);
+    } else {
+      asrText.textContent = text;
+    }
   }
   function setMsg(text, kind) {
     if (!text) { msg.hidden = true; msg.textContent = ''; msg.className = 'msg'; return; }
