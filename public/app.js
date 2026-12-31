@@ -1620,6 +1620,12 @@
     return true;
   }
 
+  function blurEmbedFocus() {
+    // If the embedded YouTube/Twitch iframe had keyboard focus, key events (Esc / F) stayed inside the
+    // cross-origin iframe and never reached the page — move focus back so Esc and F work right away.
+    try { if (document.activeElement === frame) frame.blur(); } catch (e) {}
+  }
+
   function exitFauxFullscreen() {
     if (!fauxFsEl) return;
     const el = fauxFsEl;
@@ -1636,6 +1642,7 @@
     target.classList.add('faux-fullscreen');
     document.body.classList.add('faux-fs');
     setMsg('');
+    blurEmbedFocus();
     updateFsLabels();
     requestAnimationFrame(() => { applySubPos(); requestAnimationFrame(applySubPos); });
   }
@@ -1662,9 +1669,13 @@
     try {
       if (typeof target.requestFullscreen === 'function') {
         const p = target.requestFullscreen();
-        if (p && typeof p.then === 'function') p.then(() => { if (!document.fullscreenElement) enterFauxFullscreen(target); }).catch(fail);
+        if (p && typeof p.then === 'function') p.then(() => {
+          if (!document.fullscreenElement) enterFauxFullscreen(target);
+          else blurEmbedFocus();
+        }).catch(fail);
       } else if (typeof target.webkitRequestFullscreen === 'function') {
         target.webkitRequestFullscreen();
+        blurEmbedFocus();
       } else {
         enterFauxFullscreen(target);
       }
@@ -2091,7 +2102,8 @@
           try {
             if (typeof stage.requestFullscreen === 'function') {
               const r = stage.requestFullscreen();
-              if (r && typeof r.then === 'function') r.catch(() => enterFauxFullscreen(stage));
+              if (r && typeof r.then === 'function') r.then(blurEmbedFocus).catch(() => enterFauxFullscreen(stage));
+              else blurEmbedFocus();
             } else enterFauxFullscreen(stage);
           } catch (e) { enterFauxFullscreen(stage); }
         };
@@ -2122,11 +2134,20 @@
       toggleFullscreen();
     });
     document.addEventListener('keydown', (e) => {
-      if (e.key !== 'Escape') return;
+      if (e.key !== 'Escape' && e.key !== 'Esc') return;
       if (modelsModal && !modelsModal.hidden) { closeModelsModal(); return; }
       if (infoOpen) setInfoOpen(false);
-      if (fauxFsEl) exitFauxFullscreen();
-    });
+      if (fauxFsEl) { e.preventDefault(); exitFauxFullscreen(); return; }
+      // Exit native fullscreen explicitly as well: some browsers/environments deliver Esc to the page
+      // instead of handling it in browser chrome, and calling exitFullscreen() is harmless otherwise.
+      if (document.fullscreenElement) {
+        e.preventDefault();
+        try {
+          if (document.exitFullscreen) document.exitFullscreen().catch(() => {});
+          else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+        } catch (err) {}
+      }
+    }, true);
     if (narrowMq.addEventListener) narrowMq.addEventListener('change', () => applyLayout());
     else if (narrowMq.addListener) narrowMq.addListener(() => applyLayout());
   }
