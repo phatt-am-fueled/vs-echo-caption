@@ -362,12 +362,16 @@
 
   // ---------- rendering (DOM + textContent only) ----------
   function subRow(doc, kind, th, ja, pending) {
+    // Never fall back to the untranslated source when the user only wants translated subtitles:
+    // hide the row until its translation arrives (source is still shown if translation is off or show-source is on).
+    const allowSource = settings.showJa || !settings.translate;
+    if (!th && !allowSource) return null;
     const row = doc.createElement('div');
     row.className = 'sub-row ' + kind + (pending ? ' pending' : '');
     const thDiv = doc.createElement('div');
     thDiv.className = 'sub-th';
     if (th) thDiv.textContent = th;
-    else { thDiv.textContent = ja; thDiv.classList.add('fallback'); }
+    else { thDiv.textContent = ja; if (settings.translate) thDiv.classList.add('fallback'); }
     row.appendChild(thDiv);
     if (th && settings.showJa && ja) {
       const jaDiv = doc.createElement('div');
@@ -392,10 +396,14 @@
     const rows = [];
     for (const f of finals) {
       const th = clipTail(f.th, 260), ja = clipTail(f.ja, 180);
-      if (f.th) rows.push(subRow(doc, 'final', th, ja, f.status === 'pending'));
-      else rows.push(subRow(doc, 'final', '', ja, true));
+      const row = f.th ? subRow(doc, 'final', th, ja, f.status === 'pending')
+                       : subRow(doc, 'final', '', ja, true);
+      if (row) rows.push(row);
     }
-    if (live) rows.push(subRow(doc, 'live', clipTail(live.th, 140), clipTail(live.ja, 90), !live.th));
+    if (live) {
+      const row = subRow(doc, 'live', clipTail(live.th, 140), clipTail(live.ja, 90), !live.th);
+      if (row) rows.push(row);
+    }
     return rows;
   }
 
@@ -648,7 +656,8 @@
     for (const seg of vodActiveSegments(t)) {
       const th = seg.th ? clipTail(seg.th, 260) : '';
       const orig = clipTail(seg.text, 180);
-      rows.push(subRow(doc, 'final', th, orig, !th && settings.translate));
+      const row = subRow(doc, 'final', th, orig, !th && settings.translate);
+      if (row) rows.push(row);
     }
     return rows;
   }
@@ -1961,7 +1970,27 @@
     });
     localVideo.addEventListener('ended', () => { if (vod && vod.active) updateVodAtPlayback(); });
     document.addEventListener('fullscreenchange', () => {
-      document.body.classList.toggle('is-fullscreen', !!document.fullscreenElement);
+      const fsEl = document.fullscreenElement;
+      // A video embed (YouTube / Twitch player) can enter fullscreen by its own controls. That puts the
+      // iframe in the top layer ABOVE our subtitle overlay, so subtitles disappear. Immediately hand
+      // fullscreen over to the whole stage instead, keeping the overlay on top (native or CSS fallback).
+      if (fsEl && fsEl === frame && !fauxFsEl) {
+        const promote = () => {
+          if (!nativeFullscreenAllowed()) { enterFauxFullscreen(stage); return; }
+          try {
+            if (typeof stage.requestFullscreen === 'function') {
+              const r = stage.requestFullscreen();
+              if (r && typeof r.then === 'function') r.catch(() => enterFauxFullscreen(stage));
+            } else enterFauxFullscreen(stage);
+          } catch (e) { enterFauxFullscreen(stage); }
+        };
+        try {
+          const ex = document.exitFullscreen ? document.exitFullscreen() : null;
+          if (ex && typeof ex.then === 'function') ex.then(promote).catch(promote); else promote();
+        } catch (e) { promote(); }
+        return;
+      }
+      document.body.classList.toggle('is-fullscreen', !!fsEl);
       updateFsLabels();
       requestAnimationFrame(() => { applySubPos(); requestAnimationFrame(applySubPos); });
     });

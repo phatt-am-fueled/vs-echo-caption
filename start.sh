@@ -19,12 +19,12 @@ if command -v cargo >/dev/null 2>&1; then
     NEED_BUILD=1
   fi
   if [ "$NEED_BUILD" = "1" ]; then
-    echo "🔧 กำลัง build เซิร์ฟเวอร์ Rust (ครั้งแรกใช้เวลาสักครู่)…"
+    echo "🔧 Building the Rust server (the first build takes a moment)…"
     cargo build --release --manifest-path native/Cargo.toml
   fi
   exec "$BIN" $OPEN_FLAG "$@"
 fi
 
-echo "⚠ ไม่พบ cargo — ใช้โหมด WASM (Node) แทน ซึ่งช้ากว่า Rust"
+echo "⚠ cargo not found — falling back to WASM (Node) mode, which is slower than Rust"
 bash scripts/setup-assets.sh
 exec node server.mjs --open "$@"
