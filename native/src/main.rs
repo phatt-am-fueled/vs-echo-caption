@@ -962,6 +962,8 @@ struct VodTrReq {
 }
 
 const VOD_MAX_CAPTION_CHARS: usize = 44;
+const VOD_MAX_CAPTION_SECS: f64 = 6.5;
+const VOD_MIN_CAPTION_SECS: f64 = 0.6;
 
 fn caption_visible_len(s: &str) -> usize {
     s.chars().filter(|c| !c.is_whitespace()).count()
@@ -1063,6 +1065,55 @@ fn split_caption_parts(text: &str) -> Vec<String> {
     }
     if parts.is_empty() && !text.trim().is_empty() { parts.push(text.trim().to_string()); }
     parts
+}
+
+// Split one caption in two at the best natural break near the middle (comma / space / sentence mark),
+// falling back to the character midpoint.
+fn split_text_in_two(part: &str) -> (String, String) {
+    let chars: Vec<char> = part.chars().collect();
+    let n = chars.len();
+    if n < 4 { return (part.to_string(), String::new()); }
+    let mid = n / 2;
+    let lo = (n / 4).max(1);
+    let hi = ((3 * n) / 4).min(n - 1);
+    let mut cut = mid;
+    let mut found = false;
+    for i in (lo..hi).rev() {
+        if matches!(chars[i], '、' | '，' | ',' | ' ' | '；' | ';' | '：' | ':' | '。' | '！' | '？' | '!' | '?') {
+            cut = i + 1;
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        // No punctuation near the middle: prefer a break after a hiragana character (Japanese particles /
+        // okurigana endings) instead of cutting inside a kanji compound; fall back to the midpoint.
+        let mut best: Option<usize> = None;
+        for i in lo..hi {
+            let c = chars[i];
+            if ('\u{3040}'..='\u{309F}').contains(&c) {
+                let cand = i + 1;
+                if best.map_or(true, |b| (cand as isize - mid as isize).abs() < (b as isize - mid as isize).abs()) {
+                    best = Some(cand);
+                }
+            }
+        }
+        if let Some(c) = best { cut = c; }
+    }
+    let a: String = chars[..cut].iter().collect();
+    let b: String = chars[cut..].iter().collect();
+    let (a, b) = (a.trim().to_string(), b.trim().to_string());
+    if a.is_empty() || b.is_empty() { (part.to_string(), String::new()) } else { (a, b) }
+}
+
+fn join_caption_text(a: &str, b: &str) -> String {
+    let need_space = a.chars().last().map_or(false, |c| c.is_ascii_alphanumeric())
+        && b.chars().next().map_or(false, |c| c.is_ascii_alphanumeric());
+    if need_space {
+        format!("{} {}", a.trim_end(), b.trim_start())
+    } else {
+        format!("{}{}", a.trim_end(), b.trim_start())
+    }
 }
 
 // 20 ms RMS envelope (dBFS) of the decoded chunk, used to snap sentence boundaries onto real pauses.
@@ -1174,6 +1225,7 @@ fn vod_transcribe_blocking(
         let total_w: f64 = parts.iter().map(|p| caption_visible_len(p).max(1) as f64).sum::<f64>().max(1.0);
         let mut acc = 0.0_f64;
         let mut prev_t = st;
+        let mut timed: Vec<(f64, f64, String)> = Vec::new();
         for (i, part) in parts.iter().enumerate() {
             let w = caption_visible_len(part).max(1) as f64;
             acc += w;
@@ -1188,13 +1240,66 @@ fn vod_transcribe_blocking(
                 t_end = t_end.max(prev_t + 0.05).min(en - 0.05);
             }
             if t_end > prev_t {
+                timed.push((prev_t, t_end, part.clone()));
+            }
+            prev_t = t_end;
+        }
+
+        // (1) duration cap: a caption still longer than VOD_MAX_CAPTION_SECS (slow speech / long pauses)
+        // is split in half (at a natural break when possible) with time divided by visible character count.
+        for _ in 0..6 {
+            let mut changed = false;
+            let mut next: Vec<(f64, f64, String)> = Vec::new();
+            for (s, e, p) in timed.into_iter() {
+                if e - s > VOD_MAX_CAPTION_SECS && caption_visible_len(&p) > 8 {
+                    let (a, b) = split_text_in_two(&p);
+                    if !b.is_empty() {
+                        let wa = caption_visible_len(&a).max(1) as f64;
+                        let wb = caption_visible_len(&b).max(1) as f64;
+                        let mid = s + (e - s) * (wa / (wa + wb));
+                        next.push((s, mid, a));
+                        next.push((mid, e, b));
+                        changed = true;
+                        continue;
+                    }
+                }
+                next.push((s, e, p));
+            }
+            timed = next;
+            if !changed { break; }
+        }
+
+        // (2) minimum display time: merge a very short caption (e.g. a 0.04 s "はい。") into a neighbour
+        // when the combined text still fits the char cap, otherwise extend it to VOD_MIN_CAPTION_SECS.
+        let mut idx = 0usize;
+        while idx < timed.len() {
+            if timed[idx].1 - timed[idx].0 < VOD_MIN_CAPTION_SECS {
+                let cur_len = caption_visible_len(&timed[idx].2);
+                if idx > 0 && caption_visible_len(&timed[idx - 1].2) + cur_len <= VOD_MAX_CAPTION_CHARS {
+                    let (s0, _, t0) = timed.remove(idx - 1);
+                    let (_, e1, t1) = timed.remove(idx - 1);
+                    timed.insert(idx - 1, (s0, e1, join_caption_text(&t0, &t1)));
+                    continue;
+                }
+                if idx + 1 < timed.len() && cur_len + caption_visible_len(&timed[idx + 1].2) <= VOD_MAX_CAPTION_CHARS {
+                    let (s0, _, t0) = timed.remove(idx);
+                    let (_, e1, t1) = timed.remove(idx);
+                    timed.insert(idx, (s0, e1, join_caption_text(&t0, &t1)));
+                    continue;
+                }
+                timed[idx].1 = timed[idx].0 + VOD_MIN_CAPTION_SECS;
+            }
+            idx += 1;
+        }
+
+        for (s, e, part) in timed {
+            if e > s + 0.01 {
                 segments.push(json!({
-                    "start": (prev_t.max(0.0) * 1000.0).round() / 1000.0,
-                    "end": (t_end.max(0.0) * 1000.0).round() / 1000.0,
+                    "start": (s.max(0.0) * 1000.0).round() / 1000.0,
+                    "end": (e.max(0.0) * 1000.0).round() / 1000.0,
                     "text": part
                 }));
             }
-            prev_t = t_end;
         }
     };
     for ch in pcm.chunks(16_000) {
@@ -1971,5 +2076,14 @@ mod tests {
     fn short_caption_stays_single() {
         let parts = split_caption_parts("こんにちは。");
         assert_eq!(parts, vec!["こんにちは。".to_string()]);
+    }
+
+    #[test]
+    fn time_split_prefers_kana_boundary_and_joins() {
+        let (a, b) = split_text_in_two("壊滅だとしてもクラハラモチな可能性もあるから、それ今岐阜県。");
+        assert!(b.starts_with("可能性"), "b starts with {b}");
+        assert!(!a.contains('可'), "a should not cut inside the kanji word: {a}");
+        assert_eq!(join_caption_text("はい。", "そう。"), "はい。そう。");
+        assert_eq!(join_caption_text("hello", "world"), "hello world");
     }
 }
