@@ -166,11 +166,53 @@
   // Compare two caption texts ignoring whitespace and punctuation (for carrying a live translation over to the final).
   function norm(s) { return String(s).replace(/[\s。、,.!?！？…・「」『』（）()〜~ー\-]/g, ''); }
 
+  // ---------- translation cache (localStorage, LRU) ----------
+  // Every successful translation is kept so re-watching / seeking back to the same line never calls the
+  // network again (live, VOD and after a page reload).
+  const TR_CACHE_KEY = 'tas.trCache';
+  const TR_CACHE_MAX = 600;
+  let trCache = null;
+  function loadTrCache() {
+    if (trCache) return trCache;
+    trCache = new Map();
+    try {
+      const raw = JSON.parse(localStorage.getItem(TR_CACHE_KEY) || '[]');
+      if (Array.isArray(raw)) {
+        for (const e of raw) {
+          if (Array.isArray(e) && typeof e[0] === 'string' && typeof e[1] === 'string') trCache.set(e[0], e[1]);
+        }
+      }
+    } catch (e) { trCache = new Map(); }
+    return trCache;
+  }
+  function saveTrCache() {
+    if (!trCache) return;
+    try {
+      while (trCache.size > TR_CACHE_MAX) trCache.delete(trCache.keys().next().value);
+      localStorage.setItem(TR_CACHE_KEY, JSON.stringify(Array.from(trCache)));
+    } catch (e) {}
+  }
+  function trCacheGet(key) {
+    const c = loadTrCache();
+    if (!c.has(key)) return null;
+    const v = c.get(key);
+    c.delete(key); c.set(key, v); // LRU touch
+    return v;
+  }
+  function trCacheSet(key, value) {
+    const c = loadTrCache();
+    c.delete(key); c.set(key, value);
+    saveTrCache();
+  }
+
   // ---------- translation (via local /api/translate proxy) ----------
   async function translate(text, target, signal, fromOverride) {
     const to = (typeof target === 'string' && TARGET_RE.test(target)) ? target : 'th';
     const from = fromOverride || settings.from || 'ja';
     if (from !== 'auto' && to.toLowerCase() === from.toLowerCase()) return text;
+    const cacheKey = from + '|' + to + '|' + text;
+    const hit = trCacheGet(cacheKey);
+    if (hit !== null) return hit;
     const res = await fetch('/api/translate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -182,6 +224,7 @@
     if (!res.ok || !data || typeof data.text !== 'string') {
       throw new Error((data && data.error) || ('HTTP ' + res.status));
     }
+    trCacheSet(cacheKey, data.text);
     return data.text;
   }
   function noteTranslateError(err) {
@@ -313,12 +356,18 @@
   function onCommit(words) {
     const ja = joinWords(words || []);
     if (!ja) return;
+    // Sentence time range from the word timestamps (seconds since the capture started) — stored in the
+    // transcript / history so each translated line maps to the audio interval it was spoken in.
+    const ws = (words || []).filter((w) => w && typeof w.text === 'string');
+    const w0 = ws[0], wN = ws[ws.length - 1];
+    const start = w0 && isFinite(Number(w0.start)) ? Number(w0.start) : null;
+    const end = wN && isFinite(Number(wN.end)) ? Number(wN.end) : null;
     clearTimeout(partialTimer); partialTimer = 0;
     if (partialAbort) { partialAbort.abort(); partialAbort = null; }
     liveSeq++;
     const prev = live;
     live = null;
-    const item = { id: ++finalSeq, ja: ja, th: '', status: settings.translate ? 'pending' : 'off', at: Date.now(), carried: false };
+    const item = { id: ++finalSeq, ja: ja, th: '', status: settings.translate ? 'pending' : 'off', at: Date.now(), carried: false, start: start, end: end };
     if (prev && prev.th && norm(prev.ja) === norm(ja)) { item.th = prev.th; item.carried = true; }
     finals.push(item);
     history.push(item);
@@ -552,6 +601,11 @@
     for (const h of history.slice(-120)) {
       const item = document.createElement('div');
       item.className = 'tr-item';
+      if (h.start != null && h.end != null && h.end > h.start) {
+        const tm = document.createElement('div'); tm.className = 'tr-time';
+        tm.textContent = fmtSpan(h.start, h.end);
+        item.appendChild(tm);
+      }
       const ja = document.createElement('div'); ja.className = 'tr-ja'; ja.textContent = h.ja;
       const th = document.createElement('div');
       th.className = 'tr-th' + (h.th ? '' : ' pending');
@@ -629,6 +683,16 @@
     return m + ':' + (s < 10 ? '0' : '') + s;
   }
 
+  // Live sentence timestamps (session-relative seconds) need tenth-of-a-second precision for short lines.
+  function fmtSpan(a, b) {
+    const f = (s) => {
+      s = Math.max(0, Number(s) || 0);
+      const m = Math.floor(s / 60), r = s - m * 60;
+      return m + ':' + (r < 10 ? '0' : '') + r.toFixed(1);
+    };
+    return f(a) + ' – ' + f(b);
+  }
+
   function setVodStatus(text, kind) {
     if (!vodStatus) return;
     if (!text) { vodStatus.hidden = true; vodStatus.textContent = ''; vodStatus.className = 'vod-status'; return; }
@@ -654,8 +718,14 @@
     for (const s of all) {
       const last = out[out.length - 1];
       if (last && Math.abs(last.start - s.start) < 0.8) {
-        if ((s.text || '').length > (last.text || '').length) out[out.length - 1] = s;
-        else if (!last.th && s.th) last.th = s.th;
+        if (s.text === last.text) {
+          if (!s.th && last.th) s.th = last.th;
+          out[out.length - 1] = s;
+        } else if ((s.text || '').length > (last.text || '').length) {
+          out[out.length - 1] = s;
+        } else if (!last.th && s.th) {
+          last.th = s.th;
+        }
         continue;
       }
       out.push(s);
@@ -704,16 +774,23 @@
     const frag = document.createDocumentFragment();
     for (const h of segs.slice(-160)) {
       const item = document.createElement('div');
-      const active = t >= h.start - 0.12 && t <= h.end + 0.25;
-      item.className = 'tr-item' + (active ? ' is-live' : '');
+      const active = t >= h.start - 0.08 && t <= h.end + 0.08;
+      item.className = 'tr-item clickable' + (active ? ' is-live' : '');
+      item.title = 'Seek to ' + fmtVodTime(h.start);
+      const tm = document.createElement('div'); tm.className = 'tr-time';
+      tm.textContent = fmtVodTime(h.start) + ' – ' + fmtVodTime(h.end);
       const ja = document.createElement('div'); ja.className = 'tr-ja';
-      ja.textContent = '[' + fmtVodTime(h.start) + '] ' + h.text;
+      ja.textContent = h.text;
       const th = document.createElement('div');
       th.className = 'tr-th' + (h.th ? '' : ' pending');
       if (h.th) th.textContent = h.th;
       else if (!settings.translate) th.hidden = true;
       else th.textContent = '…';
-      item.appendChild(ja); item.appendChild(th);
+      item.appendChild(tm); item.appendChild(ja); item.appendChild(th);
+      item.addEventListener('click', () => {
+        if (!vod || !vod.active) return;
+        try { localVideo.currentTime = Math.max(0, Number(h.start) || 0); } catch (e) {}
+      });
       frag.appendChild(item);
     }
     trList.replaceChildren(frag);
@@ -743,10 +820,11 @@
   function scheduleVodAround(t, force) {
     if (!vod || !vod.active || !vod.id || !vod.duration) return;
     if (force) {
-      vod.epoch++;
+      // Seeking only re-plans the queue. Completed chunks and any in-flight chunk keep running and their
+      // translations are stored, so jumping away and back never re-transcribes or re-translates the same range.
       vod.queue = [];
-      vod.loadingStart = null;
       for (const [k, v] of [...vod.chunks]) {
+        if (k === vod.loadingStart) continue;
         if (!v || v.status !== 'done') vod.chunks.delete(k);
       }
     }
