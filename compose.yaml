@@ -12,11 +12,15 @@ services:
       # - TINYASR_BEAM=4
       # - VS_LIVE_MAX_OPEN=8       # max seconds a live open sentence grows before cutting at a word pause (0 disables)
       # - VS_VOD_AUDIO_FILTER=highpass=f=120,lowpass=f=5500   # default VOD audio filter; use "none" to disable
-      # Translation provider (default: free Google Translate web endpoint)
-      # - VS_TRANSLATOR=local    # Ollama / LM Studio (OpenAI-compatible)
-      # - VS_LOCAL_URL=http://host.docker.internal:11434/v1
-      # - VS_LOCAL_MODEL=qwen2.5:3b
-      # - VS_TRANSLATOR=gemini   # Gemini API: also set GEMINI_API_KEY and optionally VS_GEMINI_MODEL
+      # Translation provider: local Ollama / LM Studio on the host (all-local, no cloud translation)
+      - VS_TRANSLATOR=local
+      - VS_LOCAL_URL=http://host.docker.internal:11434/v1
+      - VS_LOCAL_MODEL=qwen3.5:4b
+      - VS_LOCAL_REASONING_EFFORT=none   # Ollama: disable thinking for fast subtitle translation (empty = server default)
+      # - VS_LOCAL_API_KEY=...            # if the local OpenAI-compatible server needs a bearer token
+      # Cloud providers (not used while VS_TRANSLATOR=local):
+      # - VS_TRANSLATOR=google            # free Google Translate web endpoints
+      # - VS_TRANSLATOR=gemini            # Gemini API: also set GEMINI_API_KEY and optionally VS_GEMINI_MODEL
     volumes:
       - ./public:/app/public:rw  # edit UI files live + upload/delete models from the web UI (public/models)
     restart: unless-stopped

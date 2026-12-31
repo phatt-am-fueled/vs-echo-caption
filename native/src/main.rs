@@ -603,7 +603,8 @@ fn cache_put(c: &mut TrCache, key: String, val: String) {
 /// Translation provider chosen at startup:
 ///   VS_TRANSLATOR=google (default) — free Google Translate web endpoints
 ///   VS_TRANSLATOR=local            — Ollama / LM Studio / any OpenAI-compatible chat server
-///                                    (VS_LOCAL_URL, VS_LOCAL_MODEL, optional VS_LOCAL_API_KEY)
+///                                    (VS_LOCAL_URL, VS_LOCAL_MODEL, optional VS_LOCAL_API_KEY,
+///                                     optional VS_LOCAL_REASONING_EFFORT e.g. "none" to disable thinking)
 ///   VS_TRANSLATOR=gemini           — Gemini API (GEMINI_API_KEY, VS_GEMINI_MODEL)
 #[derive(Clone)]
 struct TranslatorCfg {
@@ -611,6 +612,7 @@ struct TranslatorCfg {
     local_url: String,
     local_model: String,
     local_key: Option<String>,
+    local_reasoning_effort: Option<String>,
     gemini_key: String,
     gemini_model: String,
 }
@@ -631,11 +633,17 @@ impl TranslatorCfg {
             .or_else(|_| std::env::var("VS_OLLAMA_MODEL"))
             .unwrap_or_else(|_| "qwen2.5:3b".to_string());
         let local_key = std::env::var("VS_LOCAL_API_KEY").ok().filter(|s| !s.trim().is_empty());
+        // OpenAI-compatible request field for reasoning models; on Ollama "none" turns thinking off
+        // (Qwen3.5 otherwise spends seconds on chain-of-thought before the subtitle translation).
+        let local_reasoning_effort = std::env::var("VS_LOCAL_REASONING_EFFORT")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let gemini_key = std::env::var("GEMINI_API_KEY")
             .or_else(|_| std::env::var("VS_GEMINI_API_KEY"))
             .unwrap_or_default();
         let gemini_model = std::env::var("VS_GEMINI_MODEL").unwrap_or_else(|_| "gemini-2.5-flash".to_string());
-        Self { kind, local_url, local_model, local_key, gemini_key, gemini_model }
+        Self { kind, local_url, local_model, local_key, local_reasoning_effort, gemini_key, gemini_model }
     }
 
     fn label(&self) -> String {
@@ -694,7 +702,7 @@ async fn fetch_translation_local(http: &reqwest::Client, cfg: &TranslatorCfg, te
     } else {
         format!("{base}/chat/completions")
     };
-    let body = json!({
+    let mut body = json!({
         "model": cfg.local_model,
         "stream": false,
         "temperature": 0,
@@ -703,6 +711,9 @@ async fn fetch_translation_local(http: &reqwest::Client, cfg: &TranslatorCfg, te
             { "role": "user", "content": text }
         ]
     });
+    if let Some(effort) = &cfg.local_reasoning_effort {
+        body["reasoning_effort"] = json!(effort);
+    }
     let mut req = http.post(&url).timeout(Duration::from_secs(30)).json(&body);
     if let Some(k) = &cfg.local_key {
         req = req.bearer_auth(k);
