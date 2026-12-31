@@ -242,12 +242,13 @@ main { width: 100%; max-width: 1156px; margin: 0 auto; padding: 18px 18px 46px; 
 .sub-ja { margin-top: 1px; font-size: calc(var(--sub-size) * .56); line-height: 1.4; font-weight: 500; color: rgba(203, 213, 225, .85); overflow-wrap: anywhere; }
 
 .stage-btn {
-  display: none;
+  display: inline-flex; align-items: center;
   position: absolute; top: 12px; right: 12px; z-index: 6; height: 34px; padding: 0 12px; border-radius: 10px;
   border: 1px solid rgba(255, 255, 255, .16); background: rgba(15, 20, 32, .72); color: #e2e8f0;
   font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; backdrop-filter: blur(8px);
-  opacity: .9; transition: opacity .15s, background .15s, border-color .15s;
+  opacity: .78; transition: opacity .15s, background .15s, border-color .15s;
 }
+.stage:has(> #placeholder:not([hidden])) .stage-btn { display: none; }
 .stage-btn:hover { opacity: 1; background: rgba(26, 33, 50, .95); border-color: var(--primary-line); }
 
 .stage:fullscreen { aspect-ratio: auto; max-height: none; width: 100vw; height: 100vh; border-radius: 0; border: 0; }
