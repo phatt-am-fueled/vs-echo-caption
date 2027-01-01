@@ -1443,6 +1443,11 @@ struct ReadyModel {
     model: String,
     label: String,
     note: String,
+    /// 1..=5 estimates so the picker can rank models by quality, speed and local resource use.
+    quality: u8,
+    speed: u8,
+    resource: u8,
+    mode: String,
     #[serde(skip_serializing)]
     url: String,
     #[serde(skip_serializing)]
@@ -1457,6 +1462,91 @@ fn nmt_friendly_label(name: &str) -> String {
         return format!("NLLB-200 {size}");
     }
     name.to_string()
+}
+
+/// (quality, speed, resource, mode) for an NLLB-200 NMT model, based on its size variant.
+fn nmt_metrics(name: &str) -> (u8, u8, u8, &'static str) {
+    let low = name.to_ascii_lowercase();
+    if low.contains("1.3b") || low.contains("1_3b") {
+        (4, 3, 2, "Higher accuracy")
+    } else if low.contains("600m") {
+        (3, 5, 1, "Fast & light")
+    } else {
+        (3, 4, 2, "Balanced")
+    }
+}
+
+/// Parameter count in billions parsed from an Ollama model name (e.g. `qwen3.5:4b` -> 4.0).
+fn ollama_param_billions(name: &str) -> Option<f64> {
+    let low = name.to_ascii_lowercase();
+    let bytes = low.as_bytes();
+    let mut i = 0;
+    let mut best = None;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'b' {
+                if let Ok(v) = low[start..i].parse::<f64>() {
+                    if (0.1..=500.0).contains(&v) {
+                        best = Some(v);
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    best
+}
+
+/// (quality, speed, resource, mode) for an Ollama chat model, estimated from parameter count and file size.
+fn ollama_metrics(name: &str, size_bytes: u64) -> (u8, u8, u8, &'static str) {
+    let gb = size_bytes as f64 / 1_073_741_824.0;
+    let params = ollama_param_billions(name).unwrap_or_else(|| {
+        if gb > 0.0 { gb / 0.65 } else { 7.0 }
+    });
+    let quality: u8 = if params >= 8.0 {
+        5
+    } else if params >= 3.0 {
+        4
+    } else if params >= 1.0 {
+        3
+    } else {
+        2
+    };
+    let speed: u8 = if params <= 2.0 {
+        5
+    } else if params <= 4.5 {
+        3
+    } else if params <= 9.0 {
+        2
+    } else {
+        1
+    };
+    let resource: u8 = if gb <= 0.0 {
+        2
+    } else if gb <= 2.0 {
+        1
+    } else if gb <= 4.0 {
+        3
+    } else if gb <= 7.0 {
+        4
+    } else {
+        5
+    };
+    let mode = if quality >= 5 && resource >= 4 {
+        "Best quality · heavy"
+    } else if speed >= 4 {
+        "Balanced · natural"
+    } else if quality >= 4 {
+        "Higher accuracy"
+    } else {
+        "Lightweight"
+    };
+    (quality, speed, resource, mode)
 }
 
 fn ollama_bases() -> Vec<String> {
@@ -1556,11 +1646,16 @@ async fn ready_translation_models(http: &reqwest::Client, nmt_url: &str) -> Vec<
                     if is_default {
                         note.push_str(" · default");
                     }
+                    let (quality, speed, resource, mode) = nmt_metrics(&name);
                     out.push(ReadyModel {
                         id: format!("nmt:{name}"),
                         provider: "nmt".to_string(),
                         label: nmt_friendly_label(&name),
                         note,
+                        quality,
+                        speed,
+                        resource,
+                        mode: mode.to_string(),
                         model: name,
                         url: nmt_url_clean.clone(),
                         reasoning_effort: None,
@@ -1582,11 +1677,16 @@ async fn ready_translation_models(http: &reqwest::Client, nmt_url: &str) -> Vec<
             };
             // Thinking models (Qwen3.x on Ollama) need reasoning_effort=none for fast subtitle translation.
             let effort = if low.contains("qwen3") { Some("none".to_string()) } else { None };
+            let (quality, speed, resource, mode) = ollama_metrics(&name, size);
             out.push(ReadyModel {
                 id: format!("ollama:{name}"),
                 provider: "local".to_string(),
                 label: name.clone(),
                 note: format!("Local LLM (Ollama){gb}"),
+                quality,
+                speed,
+                resource,
+                mode: mode.to_string(),
                 model: name,
                 url: format!("{base}/v1"),
                 reasoning_effort: effort,
@@ -1594,6 +1694,14 @@ async fn ready_translation_models(http: &reqwest::Client, nmt_url: &str) -> Vec<
             });
         }
     }
+    // Best quality first, then fastest, then least local resource use — the list reads as ranked modes.
+    out.sort_by(|a, b| {
+        b.quality
+            .cmp(&a.quality)
+            .then(b.speed.cmp(&a.speed))
+            .then(a.resource.cmp(&b.resource))
+            .then(a.label.cmp(&b.label))
+    });
     out
 }
 
@@ -3335,6 +3443,29 @@ mod tests {
         assert_eq!(cfg.local_reasoning_effort.as_deref(), Some("none"));
         assert_eq!(cfg.llm_instruction.as_deref(), Some("Keep it casual."));
         assert_eq!(cfg.nmt_url, "http://nmt:8765/translate");
+    }
+
+    #[test]
+    fn model_metrics_rank_nmt_and_ollama_models() {
+        let (q, s, r, mode) = nmt_metrics("nllb-200-distilled-600M-ct2-int8");
+        assert_eq!((q, s, r, mode), (3, 5, 1, "Fast & light"));
+        let (q, s, r, mode) = nmt_metrics("nllb-200-distilled-1.3B-ct2-int8");
+        assert_eq!((q, s, r, mode), (4, 3, 2, "Higher accuracy"));
+
+        assert_eq!(ollama_param_billions("qwen3.5:4b"), Some(4.0));
+        assert_eq!(ollama_param_billions("qwen3.5:9b"), Some(9.0));
+        assert_eq!(
+            ollama_param_billions("hf.co/HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive:Q8_0"),
+            Some(9.0)
+        );
+        assert_eq!(ollama_param_billions("llama3:latest"), None);
+
+        let (q, s, r, _) = ollama_metrics("qwen3.5:4b", 3_400_000_000);
+        assert_eq!((q, s, r), (4, 3, 3));
+        let (q, s, r, mode) = ollama_metrics("qwen3.5:9b", 6_500_000_000);
+        assert_eq!((q, s, r, mode), (5, 2, 4, "Best quality · heavy"));
+        let (_, s, r, mode) = ollama_metrics("hf.co/HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive:Q8_0", 10_400_000_000);
+        assert_eq!((s, r, mode), (2, 5, "Best quality · heavy"));
     }
 
     #[test]

@@ -27,7 +27,7 @@ Default ASR: [tinyasr](https://github.com/dkaraush/tinyasr) (Apache-2.0). Model-
 - **Automatic quality modes** — video content uses high-accuracy mode (`beam 6`, more retries) with a live preview translation so captions appear quickly and after seeks, while finalized sentences are re-translated accurately; live streams use low-latency realtime mode.
 - **Subtitle tools** — single-line realtime subtitle overlay that follows the speech and disappears during silence, draggable position (saved), fullscreen, Picture-in-Picture floating subtitles, subtitle-only layout, adjustable size/opacity, transcript drawer with time ranges per line (click a VOD line to seek), cached translations so seeking back never re-translates, copy all.
 - **Model manager (UI)** — enable/disable models without restarting, upload local `.tzf`/`.tzf.gz` files, download missing models with one click, or delete model files.
-- **Translation model picker (UI)** — the **Translation model** button lists every translation model already ready on this machine — installed NLLB-200 NMT models (600M / 1.3B) and installed Ollama chat models — and you click one to use it. The choice applies immediately, is saved on the server (`data/settings.json`) and survives restarts; no compose edit or rebuild.
+- **Models panel (UI)** — a single **Models** button opens one panel with two sections: **Translation model** (every ready translation model on this machine — installed NLLB-200 NMT models 600M / 1.3B and installed Ollama chat models — ranked by quality, speed and local resource use with a mode badge such as *Fast & light* / *Higher accuracy* / *Best quality · heavy* and Quality / Speed / RAM meter bars, click one to use it immediately) and **Speech recognition models** (enable/disable, upload `.tzf`/`.tzf.gz`, delete). The translation model choice applies immediately, is saved on the server (`data/settings.json`) and survives restarts; no compose edit or rebuild.
 - **Rust native backend** — Rust/axum server over WebSocket for real-time ASR (streaming partials with full-context second pass, beam 4) and a translation proxy. Pluggable translation provider: local NLLB-200 NMT service (compose default), a local LLM via Ollama / LM Studio, Google Translate, or the Gemini API.
 
 ## Deploy with Docker Compose
@@ -49,8 +49,8 @@ The Docker image includes `ffmpeg` (needed for VOD). `./public` is mounted read-
 2. For live streams: click **Start tab captions**, pick the tab playing the stream, and tick **Share tab audio**. Playing the stream in a separate tab works fine.
 3. Pick **Source** (or `Auto-detect`) and **Target**. If the source language has no local model yet, a red **! Model not ready** warning appears next to the menu — click **Download**.
 4. Open **Transcript ▾** to see history; adjust subtitle size/opacity on the right.
-5. Open **Models** to manage language models from the browser.
-6. Open **Translation model** to pick a ready local model (NLLB-200 600M/1.3B or an installed Ollama model) and click it — it becomes active immediately.
+5. Open **Models** to pick the translation model and manage speech recognition models from the browser.
+6. Open **Models** to pick a ready local translation model (NLLB-200 600M/1.3B or an installed Ollama model) and to manage speech recognition models, all in one panel — the selected translation model becomes active immediately.
 
 ### Content types and automatic modes
 
@@ -64,7 +64,7 @@ The Docker image includes `ffmpeg` (needed for VOD). `./public` is mounted read-
 
 ## Translation providers
 
-The translator is selected with environment variables (code default: Google Translate; **the bundled `compose.yaml` defaults to the fully local NLLB-200 NMT service**). The UI **Translation model** picker applies a ready local model on top of these defaults; the same values can be overridden through the `/api/settings` API, persisted in `data/settings.json` (Docker volume `vs-echo-data`; reset with `POST /api/settings/reset`).
+The translator is selected with environment variables (code default: Google Translate; **the bundled `compose.yaml` defaults to the fully local NLLB-200 NMT service**). The **Translation model** section of the UI **Models** panel applies a ready local model on top of these defaults; the same values can be overridden through the `/api/settings` API, persisted in `data/settings.json` (Docker volume `vs-echo-data`; reset with `POST /api/settings/reset`).
 
 | Provider | Variables | Notes |
 |---|---|---|

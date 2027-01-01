@@ -55,7 +55,6 @@
   const modelMissing = $('modelMissing'), modelDownloadBtn = $('modelDownloadBtn');
   const modelsBtn = $('modelsBtn'), modelsModal = $('modelsModal'), modelsClose = $('modelsClose');
   const modelsList = $('modelsList'), modelsMsg = $('modelsMsg'), modelFileIn = $('modelFileIn');
-  const customBtn = $('customBtn'), customModal = $('customModal'), customClose = $('customClose');
   const meterFill = $('meterFill'), meterDb = $('meterDb'), meterState = $('meterState');
   const perfStat = $('perfStat');
   const infoBtn = $('infoBtn'), infoPop = $('infoPop'), historyBtn = $('historyBtn');
@@ -2062,11 +2061,13 @@
     modelsModal.hidden = false;
     showModelsMsg('');
     loadModels();
+    loadCustomModels();
   }
   function closeModelsModal() {
     if (!modelsModal) return;
     modelsModal.hidden = true;
     showModelsMsg('');
+    showCustomMsg('');
   }
 
   // ---------- translation model picker (ready models on this machine) ----------
@@ -2079,6 +2080,32 @@
     el.textContent = text;
     el.className = 'models-msg' + (kind === 'err' ? ' err' : kind === 'ok' ? ' ok' : '');
   }
+
+  function modelMeter(label, value, kind, title) {
+    const wrap = document.createElement('span');
+    wrap.className = 'tmeter';
+    wrap.title = title;
+    const lab = document.createElement('span');
+    lab.className = 'tmeter-label';
+    lab.textContent = label;
+    const segs = document.createElement('span');
+    segs.className = 'tmeter-segs ' + kind;
+    const n = Math.max(1, Math.min(5, Number(value) || 0));
+    for (let i = 1; i <= 5; i++) {
+      const seg = document.createElement('span');
+      seg.className = 'tmeter-seg' + (i <= n ? ' on' : '') + (kind === 'res' ? ' r' + i : '');
+      segs.appendChild(seg);
+    }
+    const val = document.createElement('span');
+    val.className = 'tmeter-val';
+    val.textContent = n + '/5';
+    wrap.appendChild(lab); wrap.appendChild(segs); wrap.appendChild(val);
+    return wrap;
+  }
+
+  const METER_TEXT = { 1: 'Very low', 2: 'Low', 3: 'Medium', 4: 'High', 5: 'Very high' };
+  const SPEED_TEXT = { 1: 'Slowest', 2: 'Slow', 3: 'Medium', 4: 'Fast', 5: 'Fastest' };
+  const QUALITY_TEXT = { 1: 'Basic', 2: 'Fair', 3: 'Good', 4: 'High', 5: 'Best' };
 
   function renderReadyModels(data) {
     const list = $('cList');
@@ -2093,7 +2120,7 @@
     }
     const active = data.active || '';
     const frag = document.createDocumentFragment();
-    models.forEach((m) => {
+    models.forEach((m, idx) => {
       const row = document.createElement('button');
       row.type = 'button';
       const isActive = m.id === active;
@@ -2103,13 +2130,35 @@
       row.dataset.id = m.id;
       const info = document.createElement('span');
       info.className = 'tmodel-info';
+      const top = document.createElement('span');
+      top.className = 'tmodel-top';
+      const rank = document.createElement('span');
+      rank.className = 'tmodel-rank';
+      rank.textContent = '#' + (idx + 1);
+      rank.title = 'Ranked by quality, then speed, then local resource use';
       const name = document.createElement('span');
       name.className = 'tmodel-name';
       name.textContent = m.label || m.model || m.id;
+      top.appendChild(rank); top.appendChild(name);
+      if (m.mode) {
+        const mode = document.createElement('span');
+        mode.className = 'tmodel-mode';
+        mode.textContent = m.mode;
+        top.appendChild(mode);
+      }
+      info.appendChild(top);
       const note = document.createElement('span');
       note.className = 'tmodel-note';
       note.textContent = m.note || '';
-      info.appendChild(name); info.appendChild(note);
+      info.appendChild(note);
+      if (m.quality || m.speed || m.resource) {
+        const meters = document.createElement('span');
+        meters.className = 'tmodel-meters';
+        meters.appendChild(modelMeter('Quality', m.quality, 'qual', 'Translation quality estimate: ' + (QUALITY_TEXT[m.quality] || m.quality)));
+        meters.appendChild(modelMeter('Speed', m.speed, 'speed', 'Translation speed estimate: ' + (SPEED_TEXT[m.speed] || m.speed)));
+        meters.appendChild(modelMeter('RAM', m.resource, 'res', 'Local resource use (RAM/VRAM): ' + (METER_TEXT[m.resource] || m.resource) + ' — green is lighter, red is heavier'));
+        info.appendChild(meters);
+      }
       const state = document.createElement('span');
       state.className = 'tmodel-state';
       state.textContent = isActive ? 'Active' : 'Use';
@@ -2175,17 +2224,6 @@
     }
   }
 
-  function openCustomModal() {
-    if (!customModal) return;
-    customModal.hidden = false;
-    loadCustomModels();
-  }
-  function closeCustomModal() {
-    if (!customModal) return;
-    customModal.hidden = true;
-    showCustomMsg('');
-  }
-
   function bindUI() {
     $('openBtn').addEventListener('click', () => loadSource(urlInput.value));
     urlInput.addEventListener('input', updateUrlClear);
@@ -2219,9 +2257,6 @@
     modelsBtn.addEventListener('click', openModelsModal);
     modelsClose.addEventListener('click', closeModelsModal);
     modelsModal.addEventListener('click', (e) => { if (e.target === modelsModal) closeModelsModal(); });
-    customBtn.addEventListener('click', openCustomModal);
-    customClose.addEventListener('click', closeCustomModal);
-    customModal.addEventListener('click', (e) => { if (e.target === customModal) closeCustomModal(); });
     modelFileIn.addEventListener('change', (e) => {
       const f = e.target.files && e.target.files[0];
       e.target.value = '';
@@ -2305,7 +2340,6 @@
     });
     document.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape' && e.key !== 'Esc') return;
-      if (customModal && !customModal.hidden) { closeCustomModal(); return; }
       if (modelsModal && !modelsModal.hidden) { closeModelsModal(); return; }
       if (infoOpen) setInfoOpen(false);
       if (fauxFsEl) { e.preventDefault(); exitFauxFullscreen(); return; }
