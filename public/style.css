@@ -674,6 +674,24 @@ select.missing-model { border-color: rgba(244, 63, 94, .7) !important; box-shado
 .tmodel-row.hero .tmeter-segs.res .tmeter-seg.on.r4, .tmodel-row.hero .tmeter-segs.res .tmeter-seg.on.r5,
 .tmodel-row:not(.hero):not(.asr-row):hover .tmeter-segs.res .tmeter-seg.on.r4, .tmodel-row:not(.hero):not(.asr-row):hover .tmeter-segs.res .tmeter-seg.on.r5 { background: #f87171; }
 .tmeter-val { color: var(--faint); font-variant-numeric: tabular-nums; }
+/* measured benchmark strip on tested translation models (replaces the estimate meters) */
+.tmodel-bench {
+  display: inline-flex; align-items: center; flex-wrap: wrap; gap: 2px 7px; align-self: flex-start;
+  margin-top: 2px; padding: 3px 9px 3px 4px; border-radius: 9px;
+  border: 1px solid rgba(129, 140, 248, .24); background: rgba(99, 102, 241, .09);
+  font-size: 11px; line-height: 1.5; font-variant-numeric: tabular-nums;
+}
+.tbench-tag {
+  display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px;
+  background: rgba(129, 140, 248, .18); color: #c7d2fe;
+  font-size: 10px; font-weight: 700; letter-spacing: .02em; white-space: nowrap;
+}
+.tbench-vals { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.tbench-score { color: #eef2ff; font-weight: 700; }
+.tbench-speed { color: var(--muted); }
+.tmodel-row.hero .tmodel-bench { border-color: rgba(134, 239, 172, .28); background: rgba(34, 197, 94, .09); }
+.tmodel-row.hero .tbench-tag { background: rgba(134, 239, 172, .16); color: #bbf7d0; }
+.tmodel-row.hero .tbench-score { color: #f0fdf4; }
 .tmodel-state { flex: none; font-size: 12px; font-weight: 700; color: var(--muted); padding: 5px 12px; border-radius: 999px; border: 1px solid var(--border-soft); background: transparent; transition: color .15s, border-color .15s, background .15s; }
 .tmodel-row:not(.hero):not(.asr-row):hover .tmodel-state { color: #fff; border-color: var(--primary-line); background: rgba(99, 102, 241, .22); }
 .tmodel-row.hero .tmodel-state { color: #86efac; border-color: rgba(74, 222, 128, .45); background: rgba(34, 197, 94, .15); }
@@ -692,6 +710,15 @@ select.missing-model { border-color: rgba(244, 63, 94, .7) !important; box-shado
 @media (max-width: 520px) {
   .asr-row { flex-direction: column; align-items: stretch; }
   .asr-actions { justify-content: flex-end; }
+  /* tighter translation cards so the tested strip stays on one line on phones */
+  .modal { padding: 10px; }
+  .modal-card { padding: 14px 12px; }
+  .tmodel-row:not(.asr-row) { align-items: flex-start; gap: 8px; padding: 10px 10px 10px 12px; }
+  .tmodel-row:not(.asr-row) .tmodel-info { gap: 3px; }
+  .tmodel-row:not(.asr-row) .tmodel-state { padding: 4px 9px; font-size: 11px; }
+  .tmodel-row.hero .tmodel-name { font-size: 14px; }
+  .tmodel-bench { padding: 3px 7px 3px 4px; gap: 2px 6px; }
+  .tbench-tag { padding: 1px 6px; }
 }
 
 #cMsg { margin: 0 0 4px; }

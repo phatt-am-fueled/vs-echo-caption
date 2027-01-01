@@ -1528,12 +1528,103 @@ struct ReadyModel {
     speed: u8,
     resource: u8,
     mode: String,
+    /// Measured ja→th benchmark for this exact model, when it has been tested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    benchmark: Option<BenchmarkInfo>,
     #[serde(skip_serializing)]
     url: String,
     #[serde(skip_serializing)]
     reasoning_effort: Option<String>,
     #[serde(skip_serializing)]
     is_default: bool,
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct BenchmarkInfo {
+    pair: &'static str,
+    chrf: f32,
+    median_ms: u32,
+    p95_ms: u32,
+    total_sec: f32,
+    lines: u16,
+}
+
+struct BenchmarkRow {
+    provider: &'static str,
+    needle: &'static str,
+    info: BenchmarkInfo,
+}
+
+// ja→th benchmark: 99 ASR lines from 10 random one-minute chunks of a Japanese VTuber stream,
+// Google Translate used as a weak reference for chrF-6; latency measured on an Apple M2 Pro (16 GB).
+// Only models that were actually run get a score; everything else keeps the estimate meters.
+const TRANSLATION_BENCHMARKS: &[BenchmarkRow] = &[
+    BenchmarkRow {
+        provider: "local",
+        needle: "plamo-3-translate-0.8b",
+        info: BenchmarkInfo { pair: "ja→th", chrf: 36.98, median_ms: 100, p95_ms: 220, total_sec: 11.4, lines: 99 },
+    },
+    BenchmarkRow {
+        provider: "local",
+        needle: "plamo-3-translate-2b",
+        info: BenchmarkInfo { pair: "ja→th", chrf: 35.89, median_ms: 260, p95_ms: 540, total_sec: 29.9, lines: 99 },
+    },
+    BenchmarkRow {
+        provider: "local",
+        needle: "qwen3.5:4b",
+        info: BenchmarkInfo { pair: "ja→th", chrf: 33.08, median_ms: 350, p95_ms: 640, total_sec: 38.0, lines: 99 },
+    },
+    BenchmarkRow {
+        provider: "local",
+        needle: "hy-mt3",
+        info: BenchmarkInfo { pair: "ja→th", chrf: 32.89, median_ms: 170, p95_ms: 430, total_sec: 20.0, lines: 99 },
+    },
+    BenchmarkRow {
+        provider: "nmt",
+        needle: "nllb-200-distilled-1.3b",
+        info: BenchmarkInfo { pair: "ja→th", chrf: 29.90, median_ms: 320, p95_ms: 1310, total_sec: 49.0, lines: 99 },
+    },
+    BenchmarkRow {
+        provider: "nmt",
+        needle: "nllb-200-distilled-600m",
+        info: BenchmarkInfo { pair: "ja→th", chrf: 28.89, median_ms: 200, p95_ms: 510, total_sec: 24.7, lines: 99 },
+    },
+];
+
+fn benchmark_for(provider: &str, model: &str) -> Option<BenchmarkInfo> {
+    let m = model.to_ascii_lowercase();
+    TRANSLATION_BENCHMARKS
+        .iter()
+        .find(|b| b.provider == provider && m.contains(b.needle))
+        .map(|b| b.info)
+}
+
+/// Map a measured benchmark onto the picker's 1..=5 ranking tiers so tested models rank by real
+/// results instead of parameter-size guesses.
+fn benchmark_tiers(b: &BenchmarkInfo) -> (u8, u8) {
+    let quality = if b.chrf >= 35.0 {
+        5
+    } else if b.chrf >= 32.5 {
+        4
+    } else if b.chrf >= 29.5 {
+        3
+    } else if b.chrf >= 27.5 {
+        2
+    } else {
+        1
+    };
+    let speed = if b.median_ms <= 150 {
+        5
+    } else if b.median_ms <= 250 {
+        4
+    } else if b.median_ms <= 350 {
+        3
+    } else if b.median_ms <= 600 {
+        2
+    } else {
+        1
+    };
+    (quality, speed)
 }
 
 fn nmt_friendly_label(name: &str) -> String {
@@ -1782,6 +1873,7 @@ async fn ready_translation_models(http: &reqwest::Client, nmt_url: &str) -> Vec<
                         speed,
                         resource,
                         mode: mode.to_string(),
+                        benchmark: benchmark_for("nmt", &name),
                         model: name,
                         url: nmt_url_clean.clone(),
                         reasoning_effort: None,
@@ -1813,6 +1905,7 @@ async fn ready_translation_models(http: &reqwest::Client, nmt_url: &str) -> Vec<
                 speed,
                 resource,
                 mode: mode.to_string(),
+                benchmark: benchmark_for("local", &name),
                 model: name,
                 url: format!("{base}/v1"),
                 reasoning_effort: effort,
@@ -1821,11 +1914,22 @@ async fn ready_translation_models(http: &reqwest::Client, nmt_url: &str) -> Vec<
         }
     }
     // Best quality first, then fastest, then least local resource use — the list reads as ranked modes.
+    // Tested models use their measured benchmark tiers; untested models keep the size-based estimates.
+    let rank_key = |m: &ReadyModel| -> (u8, u8, u8) {
+        match m.benchmark {
+            Some(b) => {
+                let (q, s) = benchmark_tiers(&b);
+                (q, s, m.resource)
+            }
+            None => (m.quality, m.speed, m.resource),
+        }
+    };
     out.sort_by(|a, b| {
-        b.quality
-            .cmp(&a.quality)
-            .then(b.speed.cmp(&a.speed))
-            .then(a.resource.cmp(&b.resource))
+        let (qa, sa, ra) = rank_key(a);
+        let (qb, sb, rb) = rank_key(b);
+        qb.cmp(&qa)
+            .then(sb.cmp(&sa))
+            .then(ra.cmp(&rb))
             .then(a.label.cmp(&b.label))
     });
     out
@@ -3877,5 +3981,24 @@ mod tests {
         ]);
         assert_eq!(capped.len(), 2);
         assert!(capped.iter().all(|(_, _, t)| caption_visible_len(t) <= VOD_MAX_CAPTION_CHARS));
+    }
+
+    #[test]
+    fn benchmarks_match_only_tested_models_and_rank_by_score() {
+        let plamo = benchmark_for("local", "hf.co/pfnet/plamo-3-translate-2b-GGUF:Q4_K_M").unwrap();
+        assert_eq!(plamo.pair, "ja→th");
+        assert!((plamo.chrf - 35.89).abs() < 0.01);
+        assert_eq!(plamo.median_ms, 260);
+        assert_eq!(benchmark_tiers(&plamo), (5, 3));
+        let plamo_small = benchmark_for("local", "hf.co/pfnet/plamo-3-translate-0.8b-GGUF:Q4_K_M").unwrap();
+        assert_eq!(benchmark_tiers(&plamo_small), (5, 5));
+        assert!(benchmark_for("local", "qwen3.5:9b").is_none());
+        assert!(benchmark_for("local", "hy-mt3:1.8b-q4").is_some());
+        assert!(benchmark_for("nmt", "nllb-200-distilled-1.3B-ct2-int8").is_some());
+        assert!(benchmark_for("local", "nllb-200-distilled-1.3B-ct2-int8").is_none());
+        // JSON payload exposes the benchmark only for matched models.
+        let v = serde_json::to_value(plamo).unwrap();
+        assert_eq!(v["pair"], "ja→th");
+        assert!((v["chrf"].as_f64().unwrap() - 35.89).abs() < 0.01);
     }
 }
