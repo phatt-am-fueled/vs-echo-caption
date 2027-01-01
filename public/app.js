@@ -1936,45 +1936,51 @@
     if (cnt) cnt.textContent = list.length ? '(' + list.length + ')' : '';
     if (!list.length) {
       const d = document.createElement('div');
-      d.className = 'models-empty';
-      d.textContent = 'No model files in public/models/ yet';
+      d.className = 'tmodel-empty';
+      d.textContent = 'No TinyASR model files in public/models/ yet';
       modelsList.replaceChildren(d);
       return;
     }
     const frag = document.createDocumentFragment();
     for (const m of list) {
+      // Same card language as the translation model rows: name + badge + note + action pills.
       const row = document.createElement('div');
-      row.className = 'model-row';
-      const info = document.createElement('div');
-      info.className = 'model-info';
-      const name = document.createElement('div');
-      name.className = 'model-name';
+      row.className = 'tmodel-row asr-row';
+      const info = document.createElement('span');
+      info.className = 'tmodel-info';
+      const top = document.createElement('span');
+      top.className = 'tmodel-top';
+      const name = document.createElement('span');
+      name.className = 'tmodel-name';
       name.textContent = m.file;
-      const sub = document.createElement('div');
-      sub.className = 'model-sub';
+      name.title = m.file;
+      const badge = document.createElement('span');
+      badge.className = 'tmodel-mode' + (m.enabled ? ' on' : ' off');
+      badge.textContent = m.enabled ? 'Enabled' : 'Disabled';
+      top.appendChild(name); top.appendChild(badge);
+      info.appendChild(top);
+      const note = document.createElement('span');
+      note.className = 'tmodel-note';
       const primary = (m.primary_langs && m.primary_langs.length ? m.primary_langs : (m.langs || [])).map((c) => (LANG_LABELS[c] || c.toUpperCase()) + ' (' + c + ')').join(', ');
       const mb = (Number(m.size || 0) / 1048576).toFixed(1);
-      sub.textContent = (primary ? 'Languages: ' + primary + ' · ' : '') + mb + ' MB' + (m.langs && m.langs.length > (m.primary_langs || []).length ? ' · ' + m.langs.join(', ') : '');
-      info.appendChild(name); info.appendChild(sub);
-      const actions = document.createElement('div');
-      actions.className = 'model-actions';
-      const sw = document.createElement('label');
-      sw.className = 'model-switch';
-      const cb = document.createElement('input');
-      cb.type = 'checkbox';
-      cb.checked = !!m.enabled;
-      cb.setAttribute('aria-label', 'Enable / disable model ' + m.file);
-      cb.addEventListener('change', () => toggleModel(m.file, cb.checked, cb));
-      const swTxt = document.createElement('span');
-      swTxt.textContent = 'Enabled';
-      sw.appendChild(cb); sw.appendChild(swTxt);
+      note.textContent = (primary ? primary + ' · ' : '') + mb + ' MB';
+      info.appendChild(note);
+      const actions = document.createElement('span');
+      actions.className = 'asr-actions';
+      const toggle = document.createElement('button');
+      toggle.type = 'button';
+      toggle.className = 'tmodel-state';
+      toggle.textContent = m.enabled ? 'Disable' : 'Enable';
+      toggle.title = m.enabled ? 'Disable this model (re-enable anytime)' : 'Enable this model';
+      toggle.setAttribute('aria-label', (m.enabled ? 'Disable ' : 'Enable ') + m.file);
+      toggle.addEventListener('click', () => toggleModel(m.file, !m.enabled, toggle));
       const del = document.createElement('button');
       del.type = 'button';
-      del.className = 'btn ghost tiny model-del';
+      del.className = 'tmodel-state asr-del';
       del.textContent = 'Delete';
       del.title = 'Delete the model file from this machine';
       del.addEventListener('click', () => deleteModel(m.file));
-      actions.appendChild(sw); actions.appendChild(del);
+      actions.appendChild(toggle); actions.appendChild(del);
       row.appendChild(info); row.appendChild(actions);
       frag.appendChild(row);
     }
@@ -1992,15 +1998,15 @@
       syncModelsPayload(data);
     } catch (e) {
       const d = document.createElement('div');
-      d.className = 'models-empty';
+      d.className = 'tmodel-empty';
       d.textContent = 'Could not load models: ' + (e && e.message ? e.message : e) + ' (requires Rust backend)';
       modelsList.replaceChildren(d);
       showModelsMsg('Could not load model list', 'err');
     }
   }
 
-  async function toggleModel(file, enabled, checkbox) {
-    if (checkbox) checkbox.disabled = true;
+  async function toggleModel(file, enabled, button) {
+    if (button) button.disabled = true;
     try {
       const res = await fetch('/api/models/toggle', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -2013,7 +2019,7 @@
       syncModelsPayload(data);
       showModelsMsg((enabled ? 'Enabled ' : 'Disabled ') + file, 'ok');
     } catch (e) {
-      if (checkbox) { checkbox.checked = !enabled; checkbox.disabled = false; }
+      if (button) button.disabled = false;
       showModelsMsg('Could not change state: ' + (e && e.message ? e.message : e), 'err');
     }
   }
@@ -2064,24 +2070,12 @@
     }
   }
 
-  function showModelsTab(idx) {
-    const tabs = [$('mTabTranslation'), $('mTabAsr')];
-    const panels = [$('mSecTranslation'), $('mSecAsr')];
-    tabs.forEach((b, i) => {
-      if (!b) return;
-      b.classList.toggle('on', i === idx);
-      b.setAttribute('aria-selected', i === idx ? 'true' : 'false');
-    });
-    panels.forEach((p, i) => { if (p) p.hidden = i !== idx; });
-  }
-
   function openModelsModal() {
     if (!modelsModal) return;
     modelsModal.hidden = false;
     const hint = $('cMeterHint');
     if (hint) hint.hidden = true;
     showModelsMsg('');
-    showModelsTab(0);
     loadModels();
     loadCustomModels();
   }
@@ -2305,9 +2299,6 @@
     optTo.addEventListener('change', onTargetChanged);
     modelDownloadBtn.addEventListener('click', downloadMissingModel);
     modelsBtn.addEventListener('click', openModelsModal);
-    const mTabT = $('mTabTranslation'), mTabA = $('mTabAsr');
-    if (mTabT) mTabT.addEventListener('click', () => showModelsTab(0));
-    if (mTabA) mTabA.addEventListener('click', () => showModelsTab(1));
     const cMeterInfo = $('cMeterInfo'), cMeterHint = $('cMeterHint');
     if (cMeterInfo && cMeterHint) {
       cMeterInfo.addEventListener('click', () => {
