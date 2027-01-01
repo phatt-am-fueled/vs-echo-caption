@@ -52,6 +52,7 @@
   const optBg = $('optBg'), bgVal = $('bgVal');
   const detectedLang = $('detectedLang'), vodFileIn = $('vodFileIn'), vodStatus = $('vodStatus');
   const contentTypeBadge = $('contentTypeBadge'), workModeBadge = $('workModeBadge');
+  const sourceMeta = document.querySelector('.source-meta');
   const modelMissing = $('modelMissing'), modelDownloadBtn = $('modelDownloadBtn');
   const modelsBtn = $('modelsBtn'), modelsModal = $('modelsModal'), modelsClose = $('modelsClose');
   const modelsList = $('modelsList'), modelsMsg = $('modelsMsg'), modelFileIn = $('modelFileIn');
@@ -296,6 +297,8 @@
 
   function applyContentInfo() {
     const meta = CONTENT_META[contentType] || CONTENT_META.none;
+    // Keep the Content/Mode row hidden until content is actually loaded (no empty "Not specified · —" noise).
+    if (sourceMeta) sourceMeta.hidden = !contentType || contentType === 'none';
     if (contentTypeBadge) {
       contentTypeBadge.textContent = meta.label;
       contentTypeBadge.className = 'content-badge ' + contentType;
@@ -1592,8 +1595,11 @@
     $('pipBtn').textContent = pipWin ? 'Close floating' : 'Float';
     $('pipBtn').classList.toggle('on', !!pipWin);
     const vis = videoVisibleNow();
-    $('theaterBtn').textContent = vis ? 'Subtitles only' : 'Show video';
-    $('theaterBtn').classList.toggle('on', !vis);
+    const theaterBtn = $('theaterBtn');
+    theaterBtn.textContent = 'Subtitles only';
+    theaterBtn.title = vis ? 'Hide video (subtitles only)' : 'Show video';
+    theaterBtn.classList.toggle('on', !vis);
+    theaterBtn.setAttribute('aria-pressed', vis ? 'false' : 'true');
     updateFsLabels();
   }
 
@@ -2120,7 +2126,11 @@
     }
     const active = data.active || '';
     const frag = document.createDocumentFragment();
-    models.forEach((m, idx) => {
+    // Keep the API rank (#1..#N by quality/speed/RAM) but pin the active model at the top so it is visible without scrolling.
+    const ranked = models.map((m, i) => ({ m: m, rank: i + 1 }));
+    ranked.sort((a, b) => Number(b.m.id === active) - Number(a.m.id === active));
+    ranked.forEach((entry) => {
+      const m = entry.m;
       const row = document.createElement('button');
       row.type = 'button';
       const isActive = m.id === active;
@@ -2134,11 +2144,12 @@
       top.className = 'tmodel-top';
       const rank = document.createElement('span');
       rank.className = 'tmodel-rank';
-      rank.textContent = '#' + (idx + 1);
+      rank.textContent = '#' + entry.rank;
       rank.title = 'Ranked by quality, then speed, then local resource use';
       const name = document.createElement('span');
       name.className = 'tmodel-name';
       name.textContent = m.label || m.model || m.id;
+      name.title = m.model || m.id;
       top.appendChild(rank); top.appendChild(name);
       if (m.mode) {
         const mode = document.createElement('span');

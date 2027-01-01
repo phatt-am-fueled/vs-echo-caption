@@ -99,7 +99,7 @@
           <span class="pane-label">View</span>
           <div class="segmented" role="group" aria-label="View mode">
             <button id="pipBtn" class="seg-btn" type="button" title="Floating subtitle window (PiP)">Float</button>
-            <button id="theaterBtn" class="seg-btn" type="button" title="Hide / show video">Subtitles only</button>
+            <button id="theaterBtn" class="seg-btn" type="button" title="Hide / show video" aria-pressed="false">Subtitles only</button>
             <button id="fsBtn2" class="seg-btn" type="button" title="Fullscreen (F)">Fullscreen (F)</button>
           </div>
         </div>
@@ -196,6 +196,7 @@
       <section class="msection" aria-label="Translation model">
         <h3 class="msection-title">Translation model</h3>
         <p class="modal-note"><span id="customActive"></span> Click a model installed on this machine to use it immediately.</p>
+        <p class="modal-hint">Quality and Speed are estimates from the model type and size (higher is better); RAM is local resource use (green = lighter, red = heavier). Models are ranked #1…#N by quality, then speed, then RAM.</p>
         <div id="cList" class="tmodel-list" role="listbox" aria-label="Ready translation models"></div>
         <p id="cMsg" class="models-msg" role="status" hidden></p>
       </section>

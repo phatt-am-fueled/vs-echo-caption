@@ -1476,6 +1476,52 @@ fn nmt_metrics(name: &str) -> (u8, u8, u8, &'static str) {
     }
 }
 
+fn replace_ci(hay: &str, needle: &str, rep: &str) -> String {
+    let nl = needle.to_ascii_lowercase();
+    if nl.is_empty() {
+        return hay.to_string();
+    }
+    let low = hay.to_ascii_lowercase();
+    let mut out = String::new();
+    let mut start = 0;
+    while let Some(pos) = low[start..].find(&nl) {
+        let i = start + pos;
+        out.push_str(&hay[start..i]);
+        out.push_str(rep);
+        start = i + nl.len();
+    }
+    out.push_str(&hay[start..]);
+    out
+}
+
+/// Short display label for an Ollama model: strip the registry path and repeated owner token
+/// (e.g. `hf.co/HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive:Q8_0` -> `Qwen3.5-9B-Uncensored-Aggressive:Q8_0`).
+fn ollama_friendly_label(name: &str) -> String {
+    let base = name.rsplit('/').next().unwrap_or(name).trim();
+    let mut label = base.to_string();
+    let parts: Vec<&str> = name.split('/').collect();
+    if parts.len() >= 2 {
+        let owner = parts[parts.len() - 2];
+        if !owner.is_empty() && base.len() > owner.len() + 2 {
+            let stripped = replace_ci(base, &format!("-{owner}-"), "-");
+            if !stripped.is_empty() {
+                label = stripped;
+            }
+        }
+    }
+    while label.contains("--") {
+        label = label.replace("--", "-");
+    }
+    let label = label.trim_matches('-').to_string();
+    if label.chars().count() > 44 {
+        let mut short: String = label.chars().take(42).collect();
+        short.push('…');
+        short
+    } else {
+        label
+    }
+}
+
 /// Parameter count in billions parsed from an Ollama model name (e.g. `qwen3.5:4b` -> 4.0).
 fn ollama_param_billions(name: &str) -> Option<f64> {
     let low = name.to_ascii_lowercase();
@@ -1681,7 +1727,7 @@ async fn ready_translation_models(http: &reqwest::Client, nmt_url: &str) -> Vec<
             out.push(ReadyModel {
                 id: format!("ollama:{name}"),
                 provider: "local".to_string(),
-                label: name.clone(),
+                label: ollama_friendly_label(&name),
                 note: format!("Local LLM (Ollama){gb}"),
                 quality,
                 speed,
@@ -3459,6 +3505,13 @@ mod tests {
             Some(9.0)
         );
         assert_eq!(ollama_param_billions("llama3:latest"), None);
+
+        assert_eq!(ollama_friendly_label("qwen3.5:4b"), "qwen3.5:4b");
+        assert_eq!(
+            ollama_friendly_label("hf.co/HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive:Q8_0"),
+            "Qwen3.5-9B-Uncensored-Aggressive:Q8_0"
+        );
+        assert!(ollama_friendly_label("registry.example/very-long-organization/very-long-model-name-that-keeps-going:latest").chars().count() <= 44);
 
         let (q, s, r, _) = ollama_metrics("qwen3.5:4b", 3_400_000_000);
         assert_eq!((q, s, r), (4, 3, 3));
