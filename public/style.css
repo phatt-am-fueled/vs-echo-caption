@@ -623,14 +623,6 @@ select.missing-model { border-color: rgba(244, 63, 94, .7) !important; box-shado
 /* ---------- unified models modal ---------- */
 .msection-title { margin: 0 0 8px; font-size: 12px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
 
-.mtabs { display: flex; gap: 6px; margin: 8px 0 14px; padding: 4px; border-radius: 12px; border: 1px solid var(--border-soft); background: rgba(255, 255, 255, .03); }
-.mtab { flex: 1; height: 32px; border: 1px solid transparent; border-radius: 9px; background: transparent; color: var(--muted); font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer; white-space: nowrap; transition: background .15s, color .15s; }
-.mtab:hover { color: #fff; background: rgba(255, 255, 255, .06); }
-.mtab.on { color: #fff; background: rgba(99, 102, 241, .2); border-color: var(--primary-line); }
-.mtab-count { font-size: 11px; color: var(--faint); font-weight: 500; }
-.mtab.on .mtab-count { color: var(--muted); }
-#mSecAsr[hidden], #mSecTranslation[hidden] { display: none; }
-
 /* ---------- translation model picker ---------- */
 .msub-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 7px; }
 .msub-head .msection-title { margin: 0; display: inline-flex; align-items: center; gap: 6px; }
@@ -651,7 +643,7 @@ select.missing-model { border-color: rgba(244, 63, 94, .7) !important; box-shado
   color: var(--text); font: inherit; text-align: left; cursor: pointer;
   transition: border-color .15s, background .15s;
 }
-.tmodel-row:not(.hero):hover:not(:disabled) { border-color: var(--primary-line); background: var(--primary-soft); }
+.tmodel-row:not(.hero):not(.asr-row):hover:not(:disabled) { border-color: var(--primary-line); background: var(--primary-soft); }
 .tmodel-row.hero {
   cursor: default; border-color: rgba(74, 222, 128, .45);
   background: linear-gradient(180deg, rgba(34, 197, 94, .14), rgba(99, 102, 241, .09));
@@ -672,19 +664,35 @@ select.missing-model { border-color: rgba(244, 63, 94, .7) !important; box-shado
 .tmeter-seg { width: 9px; height: 6px; border-radius: 2px; background: rgba(255, 255, 255, .09); }
 .tmeter-segs .tmeter-seg.on { background: #64748b; }
 .tmodel-row.hero .tmeter-segs.qual .tmeter-seg.on,
-.tmodel-row:not(.hero):hover .tmeter-segs.qual .tmeter-seg.on { background: #818cf8; }
+.tmodel-row:not(.hero):not(.asr-row):hover .tmeter-segs.qual .tmeter-seg.on { background: #818cf8; }
 .tmodel-row.hero .tmeter-segs.speed .tmeter-seg.on,
-.tmodel-row:not(.hero):hover .tmeter-segs.speed .tmeter-seg.on { background: #38bdf8; }
+.tmodel-row:not(.hero):not(.asr-row):hover .tmeter-segs.speed .tmeter-seg.on { background: #38bdf8; }
 .tmodel-row.hero .tmeter-segs.res .tmeter-seg.on.r1, .tmodel-row.hero .tmeter-segs.res .tmeter-seg.on.r2,
-.tmodel-row:not(.hero):hover .tmeter-segs.res .tmeter-seg.on.r1, .tmodel-row:not(.hero):hover .tmeter-segs.res .tmeter-seg.on.r2 { background: #34d399; }
+.tmodel-row:not(.hero):not(.asr-row):hover .tmeter-segs.res .tmeter-seg.on.r1, .tmodel-row:not(.hero):not(.asr-row):hover .tmeter-segs.res .tmeter-seg.on.r2 { background: #34d399; }
 .tmodel-row.hero .tmeter-segs.res .tmeter-seg.on.r3,
-.tmodel-row:not(.hero):hover .tmeter-segs.res .tmeter-seg.on.r3 { background: #fbbf24; }
+.tmodel-row:not(.hero):not(.asr-row):hover .tmeter-segs.res .tmeter-seg.on.r3 { background: #fbbf24; }
 .tmodel-row.hero .tmeter-segs.res .tmeter-seg.on.r4, .tmodel-row.hero .tmeter-segs.res .tmeter-seg.on.r5,
-.tmodel-row:not(.hero):hover .tmeter-segs.res .tmeter-seg.on.r4, .tmodel-row:not(.hero):hover .tmeter-segs.res .tmeter-seg.on.r5 { background: #f87171; }
+.tmodel-row:not(.hero):not(.asr-row):hover .tmeter-segs.res .tmeter-seg.on.r4, .tmodel-row:not(.hero):not(.asr-row):hover .tmeter-segs.res .tmeter-seg.on.r5 { background: #f87171; }
 .tmeter-val { color: var(--faint); font-variant-numeric: tabular-nums; }
 .tmodel-state { flex: none; font-size: 12px; font-weight: 700; color: var(--muted); padding: 5px 12px; border-radius: 999px; border: 1px solid var(--border-soft); background: transparent; transition: color .15s, border-color .15s, background .15s; }
-.tmodel-row:not(.hero):hover .tmodel-state { color: #fff; border-color: var(--primary-line); background: rgba(99, 102, 241, .22); }
+.tmodel-row:not(.hero):not(.asr-row):hover .tmodel-state { color: #fff; border-color: var(--primary-line); background: rgba(99, 102, 241, .22); }
 .tmodel-row.hero .tmodel-state { color: #86efac; border-color: rgba(74, 222, 128, .45); background: rgba(34, 197, 94, .15); }
 .tmodel-empty { padding: 18px; text-align: center; color: var(--faint); font-size: 13px; }
+
+/* TinyASR speech model cards use the same card language as translation model rows */
+.tmodel-row.asr-row { cursor: default; }
+.tmodel-mode.on { color: #86efac; border-color: rgba(74, 222, 128, .45); background: rgba(34, 197, 94, .14); }
+.tmodel-mode.off { color: var(--muted); border-style: dashed; }
+.asr-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+.asr-row .tmodel-state { cursor: pointer; }
+.asr-row .tmodel-state:hover:not(:disabled) { color: #fff; border-color: var(--primary-line); background: rgba(99, 102, 241, .22); }
+.asr-row .tmodel-state.asr-del:hover:not(:disabled) { border-color: rgba(239, 68, 68, .55); background: rgba(239, 68, 68, .16); color: #fca5a5; }
+.asr-row .tmodel-state:disabled { opacity: .5; cursor: default; }
+#modelsList { gap: 8px; }
+@media (max-width: 520px) {
+  .asr-row { flex-direction: column; align-items: stretch; }
+  .asr-actions { justify-content: flex-end; }
+}
+
 #cMsg { margin: 0 0 4px; }
 #cMsg[hidden] { display: none; }
