@@ -621,8 +621,15 @@ select.missing-model { border-color: rgba(244, 63, 94, .7) !important; box-shado
 .url-clear:hover { background: rgba(255, 255, 255, .1); color: #fff; }
 
 /* ---------- unified models modal ---------- */
-.msection + .msection { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border-soft); }
 .msection-title { margin: 0 0 8px; font-size: 12px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+
+.mtabs { display: flex; gap: 6px; margin: 8px 0 14px; padding: 4px; border-radius: 12px; border: 1px solid var(--border-soft); background: rgba(255, 255, 255, .03); }
+.mtab { flex: 1; height: 32px; border: 1px solid transparent; border-radius: 9px; background: transparent; color: var(--muted); font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer; white-space: nowrap; transition: background .15s, color .15s; }
+.mtab:hover { color: #fff; background: rgba(255, 255, 255, .06); }
+.mtab.on { color: #fff; background: rgba(99, 102, 241, .2); border-color: var(--primary-line); }
+.mtab-count { font-size: 11px; color: var(--faint); font-weight: 500; }
+.mtab.on .mtab-count { color: var(--muted); }
+#mSecAsr[hidden], #mSecTranslation[hidden] { display: none; }
 
 /* ---------- translation model picker ---------- */
 .msub-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 7px; }

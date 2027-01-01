@@ -1932,6 +1932,8 @@
   function renderModels(data) {
     if (!modelsList) return;
     const list = (data && Array.isArray(data.models)) ? data.models : [];
+    const cnt = $('mAsrCount');
+    if (cnt) cnt.textContent = list.length ? '(' + list.length + ')' : '';
     if (!list.length) {
       const d = document.createElement('div');
       d.className = 'models-empty';
@@ -2062,12 +2064,24 @@
     }
   }
 
+  function showModelsTab(idx) {
+    const tabs = [$('mTabTranslation'), $('mTabAsr')];
+    const panels = [$('mSecTranslation'), $('mSecAsr')];
+    tabs.forEach((b, i) => {
+      if (!b) return;
+      b.classList.toggle('on', i === idx);
+      b.setAttribute('aria-selected', i === idx ? 'true' : 'false');
+    });
+    panels.forEach((p, i) => { if (p) p.hidden = i !== idx; });
+  }
+
   function openModelsModal() {
     if (!modelsModal) return;
     modelsModal.hidden = false;
     const hint = $('cMeterHint');
     if (hint) hint.hidden = true;
     showModelsMsg('');
+    showModelsTab(0);
     loadModels();
     loadCustomModels();
   }
@@ -2291,6 +2305,9 @@
     optTo.addEventListener('change', onTargetChanged);
     modelDownloadBtn.addEventListener('click', downloadMissingModel);
     modelsBtn.addEventListener('click', openModelsModal);
+    const mTabT = $('mTabTranslation'), mTabA = $('mTabAsr');
+    if (mTabT) mTabT.addEventListener('click', () => showModelsTab(0));
+    if (mTabA) mTabA.addEventListener('click', () => showModelsTab(1));
     const cMeterInfo = $('cMeterInfo'), cMeterHint = $('cMeterHint');
     if (cMeterInfo && cMeterHint) {
       cMeterInfo.addEventListener('click', () => {
