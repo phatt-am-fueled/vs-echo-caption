@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Local NLLB-200 translation service for VS Echo Caption.
 
-POST /translate {"text", "from", "to"} -> {"text"}
-GET  /health                              -> {"ok", "model"}
+POST /translate {"text", "from", "to", "model"?} -> {"text", "model"}
+GET  /health                                     -> {"ok", "model", "loaded"}
+GET  /models                                     -> {"models", "default", "loaded"}
 
-Runs a CTranslate2 NLLB-200 model on CPU with SentencePiece. Fully local: no network calls.
+Runs CTranslate2 NLLB-200 models on CPU with SentencePiece. Fully local: no network calls.
+Every model directory under the models root (with a model.bin) can be selected per request via
+"model"; the first request for a model loads it into memory (subsequent ones reuse it).
 """
 import argparse
 import json
@@ -85,28 +88,105 @@ class Nllb:
         return self.sp.decode(out).strip()
 
 
+class ModelManager:
+    """Holds the available NLLB-200 model directories and lazily loads/switches between them."""
+
+    def __init__(self, models_root, default_dir, threads):
+        self.models_root = models_root
+        self.threads = threads
+        # _meta_lock guards the dicts only (fast, never held during a model load) so /health and
+        # /models stay responsive while another request loads/switches a model.
+        self._meta_lock = threading.Lock()
+        self._load_lock = threading.Lock()
+        self._models = {}
+        self._current = None
+        self._dirs = {}
+        default_dir = os.path.normpath(default_dir)
+        default_name = os.path.basename(default_dir)
+        if os.path.isfile(os.path.join(default_dir, "model.bin")):
+            self._dirs[default_name] = default_dir
+        if os.path.isdir(models_root):
+            try:
+                for name in sorted(os.listdir(models_root)):
+                    path = os.path.join(models_root, name)
+                    if name not in self._dirs and os.path.isfile(os.path.join(path, "model.bin")):
+                        self._dirs[name] = path
+            except OSError:
+                pass
+        if not self._dirs:
+            raise SystemExit(
+                f"NMT model not found in {default_dir} (or {models_root}) — run ./scripts/setup-nmt.sh [600M|1.3B] first"
+            )
+        self.default = default_name if default_name in self._dirs else sorted(self._dirs.keys())[0]
+        # Preload the default model so the service is ready only after it is usable.
+        self.get(self.default)
+
+    def names(self):
+        with self._meta_lock:
+            return sorted(self._dirs.keys())
+
+    def loaded(self):
+        with self._meta_lock:
+            return sorted(self._models.keys())
+
+    def current(self):
+        with self._meta_lock:
+            return self._current
+
+    def get(self, name=None):
+        name = name or self.default
+        with self._meta_lock:
+            if name not in self._dirs:
+                raise KeyError(name)
+            m = self._models.get(name)
+            if m is not None:
+                self._current = name
+                return m
+        with self._load_lock:
+            with self._meta_lock:
+                m = self._models.get(name)
+                if m is not None:
+                    self._current = name
+                    return m
+                path = self._dirs[name]
+            print(f"Loading NLLB model: {path} (threads={self.threads})", flush=True)
+            m = Nllb(path, self.threads)
+            with self._meta_lock:
+                self._models[name] = m
+                self._current = name
+            print(f"NLLB model ready: {name}", flush=True)
+            return m
+
+
 class Handler(BaseHTTPRequestHandler):
-    server_version = "VS-Echo-NMT/1.0"
+    server_version = "VS-Echo-NMT/1.1"
 
     def _send(self, code, obj):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # client disconnected (e.g. a health check that timed out during a slow model load)
 
     def log_message(self, fmt, *args):
         if self.server.verbose:
             super().log_message(fmt, *args)
 
     def do_GET(self):
-        if self.path.rstrip("/") in ("", "/health"):
-            return self._send(200, {"ok": True, "model": self.server.model_name})
+        path = self.path.split("?", 1)[0].rstrip("/")
+        mgr = self.server.models
+        if path in ("", "/health"):
+            return self._send(200, {"ok": True, "model": mgr.current() or mgr.default, "loaded": mgr.loaded()})
+        if path == "/models":
+            return self._send(200, {"models": mgr.names(), "default": mgr.default, "loaded": mgr.loaded()})
         self._send(404, {"error": "not found"})
 
     def do_POST(self):
-        if self.path.rstrip("/") not in ("/translate", "/v1/translate"):
+        if self.path.split("?", 1)[0].rstrip("/") not in ("/translate", "/v1/translate"):
             return self._send(404, {"error": "not found"})
         try:
             n = int(self.headers.get("Content-Length", "0"))
@@ -126,15 +206,25 @@ class Handler(BaseHTTPRequestHandler):
         tgt = nllb_code(tgt_lang)
         if not src or not tgt:
             return self._send(400, {"error": f"unsupported language: {src_lang} -> {tgt_lang}"})
+        mgr = self.server.models
+        model = str(req.get("model") or "").strip() or None
+        if model is not None and model not in mgr.names():
+            return self._send(400, {"error": f"unknown model: {model} (available: {', '.join(mgr.names())})"})
         if src == tgt:
-            return self._send(200, {"text": text, "from": src_lang, "to": tgt_lang})
+            return self._send(200, {"text": text, "from": src_lang, "to": tgt_lang, "model": model or mgr.default})
         try:
-            out = self.server.nllb.translate(text, src, tgt)
+            nllb = mgr.get(model)
+        except KeyError:
+            return self._send(400, {"error": f"unknown model: {model}"})
+        except Exception as e:
+            return self._send(500, {"error": f"failed to load model: {e}"})
+        try:
+            out = nllb.translate(text, src, tgt)
         except Exception as e:
             return self._send(500, {"error": f"translate failed: {e}"})
         if not out:
             return self._send(500, {"error": "empty translation"})
-        self._send(200, {"text": out})
+        self._send(200, {"text": out, "model": model or mgr.default})
 
 
 def main():
@@ -145,20 +235,19 @@ def main():
         "--model-dir",
         default=os.environ.get("VS_NMT_MODEL_DIR", "/models/nllb-200-distilled-600M-ct2-int8"),
     )
+    ap.add_argument("--models-dir", default=os.environ.get("VS_NMT_MODELS_DIR", "/models"))
     ap.add_argument("--threads", type=int, default=int(os.environ.get("VS_NMT_THREADS", "4")))
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
-    if not os.path.isfile(os.path.join(args.model_dir, "model.bin")):
-        raise SystemExit(
-            f"NMT model not found in {args.model_dir} — run ./scripts/setup-nmt.sh [600M|1.3B] first"
-        )
-    print(f"Loading NLLB model: {args.model_dir} (threads={args.threads})", flush=True)
-    nllb = Nllb(args.model_dir, args.threads)
+    mgr = ModelManager(args.models_dir, args.model_dir, args.threads)
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
-    srv.nllb = nllb
-    srv.model_name = os.path.basename(os.path.normpath(args.model_dir))
+    srv.models = mgr
     srv.verbose = args.verbose
-    print(f"NMT server ready on http://{args.host}:{args.port} ({srv.model_name})", flush=True)
+    print(
+        f"NMT server ready on http://{args.host}:{args.port} "
+        f"(default={mgr.default}, models={', '.join(mgr.names())})",
+        flush=True,
+    )
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

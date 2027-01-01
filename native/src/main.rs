@@ -411,8 +411,16 @@ fn send_events(bus: &broadcast::Sender<String>, evs: &[Event], last: bool) {
 const DEFAULT_LIVE_MAX_OPEN: f64 = 8.0;
 
 /// How long (seconds) a live open sentence may grow before a re-decode cuts it at the best word pause.
-/// Override with VS_LIVE_MAX_OPEN (0 disables the extra cut; the built-in 20 s cap still applies).
+/// Override with VS_LIVE_MAX_OPEN (0 disables the extra cut; the built-in 20 s cap still applies) or the
+/// UI Custom panel (runtime override, no restart).
 fn live_max_open() -> f64 {
+    if let Some(s) = SETTINGS.get() {
+        if let Some(v) = s.read().unwrap().live_max_open {
+            if v.is_finite() && v >= 0.0 {
+                return v.min(60.0);
+            }
+        }
+    }
     static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
         std::env::var("VS_LIVE_MAX_OPEN")
@@ -600,13 +608,189 @@ fn cache_put(c: &mut TrCache, key: String, val: String) {
     }
 }
 
+/// Runtime settings editable from the UI "Custom" panel. Every field is an optional override on
+/// top of the environment defaults (`None` = use the env/default). Saved as JSON on disk so the
+/// overrides survive container restarts; changing a field applies immediately, no rebuild needed.
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+struct Settings {
+    translator: Option<String>,
+    nmt_url: Option<String>,
+    nmt_model: Option<String>,
+    local_url: Option<String>,
+    local_model: Option<String>,
+    local_key: Option<String>,
+    local_reasoning_effort: Option<String>,
+    gemini_model: Option<String>,
+    gemini_key: Option<String>,
+    llm_instruction: Option<String>,
+    live_max_open: Option<f64>,
+    vod_audio_filter: Option<String>,
+}
+
+/// Current settings, shared by the HTTP handlers and the live ASR / VOD knobs (live_max_open, vod filter).
+static SETTINGS: std::sync::OnceLock<Arc<RwLock<Settings>>> = std::sync::OnceLock::new();
+
+fn clean_opt(v: Option<String>) -> Option<String> {
+    v.map(|x| x.trim().to_string()).filter(|x| !x.is_empty())
+}
+
+fn is_http_url(s: &str) -> bool {
+    (s.starts_with("http://") || s.starts_with("https://"))
+        && s.len() <= 500
+        && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn normalize_translator_kind(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "local" | "ollama" | "lmstudio" | "openai" => "local",
+        "nmt" | "nllb" => "nmt",
+        "gemini" => "gemini",
+        _ => "google",
+    }
+    .to_string()
+}
+
+impl Settings {
+    /// Trim fields, reject invalid values, and normalize names before storing/applying.
+    fn normalized(mut self) -> Result<Self, String> {
+        self.translator = match clean_opt(self.translator) {
+            Some(v) => match v.to_ascii_lowercase().as_str() {
+                "nmt" | "nllb" => Some("nmt".to_string()),
+                "local" | "ollama" | "lmstudio" | "openai" => Some("local".to_string()),
+                "gemini" => Some("gemini".to_string()),
+                "google" => Some("google".to_string()),
+                _ => return Err(format!("unknown translation provider: {v}")),
+            },
+            None => None,
+        };
+        self.nmt_url = clean_opt(self.nmt_url);
+        if let Some(u) = &self.nmt_url {
+            if !is_http_url(u) {
+                return Err("NMT URL must start with http:// or https://".to_string());
+            }
+        }
+        self.nmt_model = clean_opt(self.nmt_model);
+        if let Some(m) = &self.nmt_model {
+            if m.len() > 100 || !m.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+                return Err("NMT model name may only contain letters, digits, '-', '_' and '.'".to_string());
+            }
+        }
+        self.local_url = clean_opt(self.local_url);
+        if let Some(u) = &self.local_url {
+            if !is_http_url(u) {
+                return Err("LLM URL must start with http:// or https://".to_string());
+            }
+        }
+        self.local_model = clean_opt(self.local_model);
+        if let Some(m) = &self.local_model {
+            if m.len() > 200 || m.chars().any(|c| c.is_control()) {
+                return Err("invalid LLM model name".to_string());
+            }
+        }
+        self.local_key = clean_opt(self.local_key);
+        if self.local_key.as_ref().is_some_and(|k| k.len() > 500) {
+            return Err("LLM API key is too long".to_string());
+        }
+        self.local_reasoning_effort = match clean_opt(self.local_reasoning_effort) {
+            Some(v) => {
+                let low = v.to_ascii_lowercase();
+                if !matches!(low.as_str(), "none" | "low" | "medium" | "high") {
+                    return Err("reasoning effort must be none, low, medium or high".to_string());
+                }
+                Some(low)
+            }
+            None => None,
+        };
+        self.gemini_model = clean_opt(self.gemini_model);
+        if let Some(m) = &self.gemini_model {
+            if m.len() > 100 || !m.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+                return Err("invalid Gemini model name".to_string());
+            }
+        }
+        self.gemini_key = clean_opt(self.gemini_key);
+        if self.gemini_key.as_ref().is_some_and(|k| k.len() > 500) {
+            return Err("Gemini API key is too long".to_string());
+        }
+        self.llm_instruction = clean_opt(self.llm_instruction);
+        if let Some(t) = &self.llm_instruction {
+            if t.chars().count() > 2000 {
+                return Err("custom instruction is too long (max 2000 characters)".to_string());
+            }
+        }
+        if let Some(v) = self.live_max_open {
+            if !v.is_finite() || !(0.0..=60.0).contains(&v) {
+                return Err("live max open must be between 0 and 60 seconds".to_string());
+            }
+        }
+        // Empty string is meaningful here: it disables the VOD audio filter (override = no filter).
+        self.vod_audio_filter = self.vod_audio_filter.map(|x| x.trim().to_string());
+        if let Some(f) = &self.vod_audio_filter {
+            if f.len() > 300 || f.chars().any(|c| c.is_control()) {
+                return Err("VOD audio filter is too long or contains control characters".to_string());
+            }
+        }
+        Ok(self)
+    }
+
+    fn to_json(&self) -> Value {
+        serde_json::to_value(self).unwrap_or(Value::Null)
+    }
+}
+
+fn settings_file_path() -> PathBuf {
+    if let Ok(p) = std::env::var("VS_SETTINGS_FILE") {
+        let p = p.trim();
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    let container = PathBuf::from("/app/data");
+    if container.is_dir() {
+        return container.join("settings.json");
+    }
+    PathBuf::from("data/settings.json")
+}
+
+fn load_settings(path: &PathBuf) -> Settings {
+    let Ok(txt) = std::fs::read_to_string(path) else { return Settings::default(); };
+    match serde_json::from_str::<Settings>(&txt) {
+        Ok(s) => match s.normalized() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("Ignoring invalid settings file {}: {e}", path.display());
+                Settings::default()
+            }
+        },
+        Err(e) => {
+            eprintln!("Ignoring unreadable settings file {}: {e}", path.display());
+            Settings::default()
+        }
+    }
+}
+
+fn persist_settings(path: &PathBuf, s: &Settings) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    let tmp = path.with_extension("json.tmp");
+    let body = serde_json::to_string_pretty(s).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, body).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Translation provider chosen at startup:
 ///   VS_TRANSLATOR=google (default) — free Google Translate web endpoints
 ///   VS_TRANSLATOR=local            — Ollama / LM Studio / any OpenAI-compatible chat server
 ///                                    (VS_LOCAL_URL, VS_LOCAL_MODEL, optional VS_LOCAL_API_KEY,
-///                                     optional VS_LOCAL_REASONING_EFFORT e.g. "none" to disable thinking)
-///   VS_TRANSLATOR=nmt              — local NLLB-200 NMT service (nmt/nmt_server.py, VS_NMT_URL)
+///                                     optional VS_LOCAL_REASONING_EFFORT e.g. "none" to disable thinking,
+///                                     optional VS_LLM_INSTRUCTION appended to the system prompt)
+///   VS_TRANSLATOR=nmt              — local NLLB-200 NMT service (nmt/nmt_server.py, VS_NMT_URL, optional VS_NMT_MODEL)
 ///   VS_TRANSLATOR=gemini           — Gemini API (GEMINI_API_KEY, VS_GEMINI_MODEL)
+/// The UI Custom panel can override any of these at runtime (see Settings).
 #[derive(Clone)]
 struct TranslatorCfg {
     kind: String,
@@ -615,20 +799,16 @@ struct TranslatorCfg {
     local_key: Option<String>,
     local_reasoning_effort: Option<String>,
     nmt_url: String,
+    nmt_model: String,
     gemini_key: String,
     gemini_model: String,
+    llm_instruction: Option<String>,
 }
 
 impl TranslatorCfg {
     fn from_env() -> Self {
         let raw = std::env::var("VS_TRANSLATOR").unwrap_or_else(|_| "google".to_string());
-        let kind = match raw.trim().to_ascii_lowercase().as_str() {
-            "local" | "ollama" | "lmstudio" | "openai" => "local",
-            "nmt" | "nllb" => "nmt",
-            "gemini" => "gemini",
-            _ => "google",
-        }
-        .to_string();
+        let kind = normalize_translator_kind(&raw);
         let local_url = std::env::var("VS_LOCAL_URL")
             .or_else(|_| std::env::var("VS_OLLAMA_URL"))
             .unwrap_or_else(|_| "http://127.0.0.1:11434/v1".to_string());
@@ -643,17 +823,82 @@ impl TranslatorCfg {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let nmt_url = std::env::var("VS_NMT_URL").unwrap_or_else(|_| "http://127.0.0.1:8765/translate".to_string());
+        let nmt_model = std::env::var("VS_NMT_MODEL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default();
         let gemini_key = std::env::var("GEMINI_API_KEY")
             .or_else(|_| std::env::var("VS_GEMINI_API_KEY"))
             .unwrap_or_default();
         let gemini_model = std::env::var("VS_GEMINI_MODEL").unwrap_or_else(|_| "gemini-2.5-flash".to_string());
-        Self { kind, local_url, local_model, local_key, local_reasoning_effort, nmt_url, gemini_key, gemini_model }
+        let llm_instruction = std::env::var("VS_LLM_INSTRUCTION")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Self {
+            kind,
+            local_url,
+            local_model,
+            local_key,
+            local_reasoning_effort,
+            nmt_url,
+            nmt_model,
+            gemini_key,
+            gemini_model,
+            llm_instruction,
+        }
+    }
+
+    fn resolved(s: &Settings) -> Self {
+        let mut c = Self::from_env();
+        c.apply(s);
+        c
+    }
+
+    fn apply(&mut self, s: &Settings) {
+        if let Some(v) = &s.translator {
+            self.kind = v.clone();
+        }
+        if let Some(v) = &s.nmt_url {
+            self.nmt_url = v.clone();
+        }
+        if let Some(v) = &s.nmt_model {
+            self.nmt_model = v.clone();
+        }
+        if let Some(v) = &s.local_url {
+            self.local_url = v.clone();
+        }
+        if let Some(v) = &s.local_model {
+            self.local_model = v.clone();
+        }
+        if let Some(v) = &s.local_key {
+            self.local_key = Some(v.clone());
+        }
+        if let Some(v) = &s.local_reasoning_effort {
+            self.local_reasoning_effort = Some(v.clone());
+        }
+        if let Some(v) = &s.gemini_model {
+            self.gemini_model = v.clone();
+        }
+        if let Some(v) = &s.gemini_key {
+            self.gemini_key = v.clone();
+        }
+        if let Some(v) = &s.llm_instruction {
+            self.llm_instruction = Some(v.clone());
+        }
     }
 
     fn label(&self) -> String {
         match self.kind.as_str() {
             "local" => format!("local LLM ({}) at {}", self.local_model, self.local_url),
-            "nmt" => format!("local NMT at {}", self.nmt_url),
+            "nmt" => {
+                if self.nmt_model.is_empty() {
+                    format!("local NMT at {}", self.nmt_url)
+                } else {
+                    format!("local NMT ({}) at {}", self.nmt_model, self.nmt_url)
+                }
+            }
             "gemini" => format!("gemini ({})", self.gemini_model),
             _ => "google".to_string(),
         }
@@ -672,8 +917,8 @@ fn lang_name(code: &str) -> String {
     name.to_string()
 }
 
-fn llm_system_prompt(from: &str, to: &str) -> String {
-    if from == "auto" {
+fn llm_system_prompt(from: &str, to: &str, instruction: Option<&str>) -> String {
+    let mut p = if from == "auto" {
         format!(
             "You are a professional subtitle translator. Translate the user's text into {}. Detect the source language yourself. Output only the translation, with no quotes, notes or explanations.",
             lang_name(to)
@@ -684,7 +929,12 @@ fn llm_system_prompt(from: &str, to: &str) -> String {
             lang_name(from),
             lang_name(to)
         )
+    };
+    if let Some(extra) = instruction.map(str::trim).filter(|s| !s.is_empty()) {
+        p.push_str(" Additional instruction: ");
+        p.push_str(extra);
     }
+    p
 }
 
 // Local models sometimes wrap answers in reasoning tags or quotes; keep only the translated text.
@@ -712,7 +962,7 @@ async fn fetch_translation_local(http: &reqwest::Client, cfg: &TranslatorCfg, te
         "stream": false,
         "temperature": 0,
         "messages": [
-            { "role": "system", "content": llm_system_prompt(from, to) },
+            { "role": "system", "content": llm_system_prompt(from, to, cfg.llm_instruction.as_deref()) },
             { "role": "user", "content": text }
         ]
     });
@@ -739,13 +989,17 @@ async fn fetch_translation_local(http: &reqwest::Client, cfg: &TranslatorCfg, te
     Ok(out)
 }
 
-/// Local NLLB-200 NMT service (nmt/nmt_server.py): POST {text, from, to} -> {text}.
+/// Local NLLB-200 NMT service (nmt/nmt_server.py): POST {text, from, to, model?} -> {text}.
 async fn fetch_translation_nmt(http: &reqwest::Client, cfg: &TranslatorCfg, text: &str, from: &str, to: &str) -> Result<String, String> {
     let url = cfg.nmt_url.trim();
-    let body = json!({ "text": text, "from": from, "to": to });
+    let mut body = json!({ "text": text, "from": from, "to": to });
+    if !cfg.nmt_model.trim().is_empty() {
+        body["model"] = json!(cfg.nmt_model.trim());
+    }
     let r = http
         .post(url)
-        .timeout(Duration::from_secs(15))
+        // Longer than a normal request: switching the NMT model loads it on first use.
+        .timeout(Duration::from_secs(60))
         .json(&body)
         .send()
         .await
@@ -767,7 +1021,7 @@ async fn fetch_translation_gemini(http: &reqwest::Client, cfg: &TranslatorCfg, t
     }
     let model = cfg.gemini_model.trim();
     let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent");
-    let prompt = format!("{}\n\n{}", llm_system_prompt(from, to), text);
+    let prompt = format!("{}\n\n{}", llm_system_prompt(from, to, cfg.llm_instruction.as_deref()), text);
     let body = json!({
         "contents": [{ "parts": [{ "text": prompt }] }],
         "generationConfig": { "temperature": 0 }
@@ -931,7 +1185,9 @@ struct AppState {
     asr_tx: mpsc::UnboundedSender<AsrCmd>,
     bus: broadcast::Sender<String>,
     http: reqwest::Client,
-    translator: TranslatorCfg,
+    translator: Arc<RwLock<TranslatorCfg>>,
+    settings: Arc<RwLock<Settings>>,
+    settings_path: PathBuf,
     cache: Arc<Mutex<TrCache>>,
     threads: usize,
     port: u16,
@@ -999,6 +1255,7 @@ fn model_catalog_json() -> Vec<Value> {
 async fn config_handler(State(st): State<AppState>) -> Json<Value> {
     let entries = registry_snapshot(&st.models);
     let langs = primary_lang_codes(&entries, &st.default_lang);
+    let tcfg = st.translator.read().unwrap().clone();
     Json(json!({
         "backend": "rust",
         "asr": "tinyasr-native",
@@ -1006,7 +1263,8 @@ async fn config_handler(State(st): State<AppState>) -> Json<Value> {
         "lang": st.default_lang,
         "langs": langs,
         "auto": st.lid_model.is_some(),
-        "translator": st.translator.kind,
+        "translator": tcfg.kind,
+        "translator_label": tcfg.label(),
         "catalog": model_catalog_json(),
     }))
 }
@@ -1068,12 +1326,178 @@ async fn translate_handler(State(st): State<AppState>, Json(req): Json<TrReq>) -
             return Json(json!({ "text": hit, "from": from, "to": to, "cached": true })).into_response();
         }
     }
-    match fetch_translation(&st.http, &st.translator, &text, &from, &to).await {
+    let tcfg = st.translator.read().unwrap().clone();
+    match fetch_translation(&st.http, &tcfg, &text, &from, &to).await {
         Ok(out) => {
             let mut c = st.cache.lock().await;
             cache_put(&mut c, cache_key, out.clone());
             Json(json!({ "text": out, "from": from, "to": to })).into_response()
         }
+        Err(e) => json_error(StatusCode::BAD_GATEWAY, &e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Custom settings (UI panel): runtime overrides persisted to a JSON file
+// ---------------------------------------------------------------------------
+
+fn apply_runtime_settings(st: &AppState, settings: Settings, resolved: TranslatorCfg) {
+    *st.settings.write().unwrap() = settings;
+    if let Some(g) = SETTINGS.get() {
+        if !Arc::ptr_eq(g, &st.settings) {
+            *g.write().unwrap() = st.settings.read().unwrap().clone();
+        }
+    }
+    *st.translator.write().unwrap() = resolved;
+}
+
+async fn nmt_model_list(http: &reqwest::Client, nmt_url: &str) -> Vec<String> {
+    let u = nmt_url.trim().trim_end_matches('/');
+    let base = u.strip_suffix("/translate").unwrap_or(u).trim_end_matches('/');
+    let url = format!("{base}/models");
+    let Ok(r) = http.get(&url).timeout(Duration::from_secs(2)).send().await else {
+        return Vec::new();
+    };
+    if !r.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(v) = r.json::<Value>().await else { return Vec::new(); };
+    v.get("models")
+        .and_then(|m| m.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default()
+}
+
+async fn settings_json(st: &AppState) -> Value {
+    let cfg = st.translator.read().unwrap().clone();
+    let overrides = st.settings.read().unwrap().to_json();
+    let nmt_models = nmt_model_list(&st.http, &cfg.nmt_url).await;
+    json!({
+        "translator": cfg.kind,
+        "nmt_url": cfg.nmt_url,
+        "nmt_model": cfg.nmt_model,
+        "nmt_models": nmt_models,
+        "local_url": cfg.local_url,
+        "local_model": cfg.local_model,
+        "local_key": cfg.local_key.clone().unwrap_or_default(),
+        "local_reasoning_effort": cfg.local_reasoning_effort.clone().unwrap_or_default(),
+        "gemini_model": cfg.gemini_model,
+        "gemini_key": cfg.gemini_key.clone(),
+        "llm_instruction": cfg.llm_instruction.clone().unwrap_or_default(),
+        "live_max_open": live_max_open(),
+        "vod_audio_filter": vod_audio_filter_raw(),
+        "label": cfg.label(),
+        "overrides": overrides,
+    })
+}
+
+async fn warmup_translator(http: &reqwest::Client, cfg: &TranslatorCfg) -> Result<u64, String> {
+    if !matches!(cfg.kind.as_str(), "nmt" | "local") {
+        return Ok(0);
+    }
+    let t = Instant::now();
+    fetch_translation(http, cfg, "こんにちは", "ja", "th").await?;
+    Ok(t.elapsed().as_millis() as u64)
+}
+
+async fn settings_get_handler(State(st): State<AppState>) -> Json<Value> {
+    Json(settings_json(&st).await)
+}
+
+async fn settings_save_handler(State(st): State<AppState>, Json(body): Json<Settings>) -> Response {
+    let settings = match body.normalized() {
+        Ok(s) => s,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, &e),
+    };
+    if let Err(e) = persist_settings(&st.settings_path, &settings) {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to save settings: {e}"));
+    }
+    let resolved = TranslatorCfg::resolved(&settings);
+    apply_runtime_settings(&st, settings, resolved.clone());
+    {
+        let mut c = st.cache.lock().await;
+        c.map.clear();
+        c.order.clear();
+    }
+    let warmup = match warmup_translator(&st.http, &resolved).await {
+        Ok(ms) => json!({ "ok": true, "ms": ms }),
+        Err(e) => json!({ "ok": false, "error": e }),
+    };
+    let mut out = settings_json(&st).await;
+    out["warmup"] = warmup;
+    Json(out).into_response()
+}
+
+async fn settings_reset_handler(State(st): State<AppState>) -> Response {
+    if let Err(e) = std::fs::remove_file(&st.settings_path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to reset settings: {e}"));
+        }
+    }
+    let settings = Settings::default();
+    let resolved = TranslatorCfg::resolved(&settings);
+    apply_runtime_settings(&st, settings, resolved.clone());
+    {
+        let mut c = st.cache.lock().await;
+        c.map.clear();
+        c.order.clear();
+    }
+    let warmup = match warmup_translator(&st.http, &resolved).await {
+        Ok(ms) => json!({ "ok": true, "ms": ms }),
+        Err(e) => json!({ "ok": false, "error": e }),
+    };
+    let mut out = settings_json(&st).await;
+    out["warmup"] = warmup;
+    Json(out).into_response()
+}
+
+#[derive(Deserialize)]
+struct SettingsTestReq {
+    #[serde(default)]
+    settings: Option<Settings>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    from: Option<String>,
+    #[serde(default)]
+    to: Option<String>,
+}
+
+fn valid_lang_code(v: &str) -> bool {
+    let n = v.len();
+    n >= 2 && n <= 12
+        && v.as_bytes()[0].is_ascii_alphabetic()
+        && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+async fn settings_test_handler(State(st): State<AppState>, Json(req): Json<SettingsTestReq>) -> Response {
+    let text = req.text.unwrap_or_default().trim().to_string();
+    if text.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "text is required");
+    }
+    if text.chars().count() > 500 {
+        return json_error(StatusCode::BAD_REQUEST, "text too long");
+    }
+    let cfg = match req.settings {
+        Some(s) => match s.normalized() {
+            Ok(s) => TranslatorCfg::resolved(&s),
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, &e),
+        },
+        None => st.translator.read().unwrap().clone(),
+    };
+    let from = req.from.unwrap_or_else(|| "ja".to_string()).trim().to_ascii_lowercase();
+    let to = req.to.unwrap_or_else(|| "th".to_string()).trim().to_ascii_lowercase();
+    if !valid_lang_code(&from) || !valid_lang_code(&to) {
+        return json_error(StatusCode::BAD_REQUEST, "invalid language code");
+    }
+    let t0 = Instant::now();
+    match fetch_translation(&st.http, &cfg, &text, &from, &to).await {
+        Ok(out) => Json(json!({
+            "text": out,
+            "ms": t0.elapsed().as_millis() as u64,
+            "label": cfg.label(),
+        }))
+        .into_response(),
         Err(e) => json_error(StatusCode::BAD_GATEWAY, &e),
     }
 }
@@ -1516,9 +1940,18 @@ fn parse_vod_audio_filter(raw: &str) -> Option<String> {
     }
 }
 
+/// Raw VOD audio filter string: UI Custom override if set, else env VS_VOD_AUDIO_FILTER, else the default.
+fn vod_audio_filter_raw() -> String {
+    if let Some(s) = SETTINGS.get() {
+        if let Some(raw) = &s.read().unwrap().vod_audio_filter {
+            return raw.clone();
+        }
+    }
+    std::env::var("VS_VOD_AUDIO_FILTER").unwrap_or_else(|_| DEFAULT_VOD_AUDIO_FILTER.to_string())
+}
+
 fn vod_audio_filter() -> Option<String> {
-    let raw = std::env::var("VS_VOD_AUDIO_FILTER").unwrap_or_else(|_| DEFAULT_VOD_AUDIO_FILTER.to_string());
-    parse_vod_audio_filter(&raw)
+    parse_vod_audio_filter(&vod_audio_filter_raw())
 }
 
 fn is_match_char(c: char) -> bool {
@@ -2519,18 +2952,30 @@ async fn run(cfg: Config) -> Result<(), String> {
         .build()
         .map_err(|e| format!("Failed to create HTTP client: {e}"))?;
 
-    let translator = TranslatorCfg::from_env();
-    let translator_label = translator.label();
+    let settings_path = settings_file_path();
+    let settings_path_display = settings_path.display().to_string();
+    let settings_loaded = load_settings(&settings_path);
+    let settings_arc = Arc::new(RwLock::new(settings_loaded.clone()));
+    let _ = SETTINGS.set(settings_arc.clone());
+    let translator_cfg = TranslatorCfg::resolved(&settings_loaded);
+    let translator_label = translator_cfg.label();
+    let translator = Arc::new(RwLock::new(translator_cfg.clone()));
 
-    // Warm up DNS/TLS/HTTP pool so the first real subtitle translation is not slower than the rest.
-    // Only for the Google web endpoint; local LLM / Gemini warm up on first use.
-    if translator.kind == "google" {
+    // Warm up provider + HTTP pool so the first real subtitle translation is not slower than the rest.
+    // Google gets a few calls; local NMT / LLM load their model on this first request; Gemini warms on first use.
+    if translator_cfg.kind == "google" {
         let http_warm = http.clone();
-        let tcfg_warm = translator.clone();
+        let tcfg_warm = translator_cfg.clone();
         tokio::spawn(async move {
             let _ = fetch_translation(&http_warm, &tcfg_warm, "こんにちは", "ja", "th").await;
             let _ = fetch_translation(&http_warm, &tcfg_warm, "こんにちは", "ja", "en").await;
             let _ = fetch_translation(&http_warm, &tcfg_warm, "hello", "en", "th").await;
+        });
+    } else if matches!(translator_cfg.kind.as_str(), "nmt" | "local") {
+        let http_warm = http.clone();
+        let tcfg_warm = translator_cfg.clone();
+        tokio::spawn(async move {
+            let _ = fetch_translation(&http_warm, &tcfg_warm, "こんにちは", "ja", "th").await;
         });
     }
 
@@ -2539,6 +2984,8 @@ async fn run(cfg: Config) -> Result<(), String> {
         bus,
         http,
         translator,
+        settings: settings_arc,
+        settings_path,
         cache: Arc::new(Mutex::new(TrCache::default())),
         threads,
         port: cfg.port,
@@ -2557,6 +3004,9 @@ async fn run(cfg: Config) -> Result<(), String> {
         .route("/api/config", get(config_handler))
         .route("/api/health", get(health_handler))
         .route("/api/translate", post(translate_handler))
+        .route("/api/settings", get(settings_get_handler).post(settings_save_handler))
+        .route("/api/settings/reset", post(settings_reset_handler))
+        .route("/api/settings/test", post(settings_test_handler))
         .route("/api/models", get(models_list_handler))
         .route("/api/models/upload", post(models_upload_handler).layer(DefaultBodyLimit::disable()))
         .route("/api/models/download", post(models_download_handler))
@@ -2583,7 +3033,7 @@ async fn run(cfg: Config) -> Result<(), String> {
     println!("  VS Echo Caption — live captions for YouTube / Twitch  (native Rust backend)");
     println!("  ▶ Open: {url}");
     println!("  tinyasr: Rust {threads} threads · beam {beam} · models loaded in {load_ms} ms · language {}", cfg.lang);
-    println!("  translator: {translator_label}");
+    println!("  translator: {translator_label} (override in the UI Custom panel; saved to {settings_path_display})");
     println!("  Requires Chrome or Edge (tab audio sharing) · Press Ctrl+C to stop the server");
     println!();
 
@@ -2603,6 +3053,59 @@ async fn run(cfg: Config) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_normalize_validates_and_cleans() {
+        let s = Settings {
+            translator: Some(" NLLB ".into()),
+            nmt_url: Some(" http://nmt:8765/translate ".into()),
+            nmt_model: Some("nllb-200-distilled-1.3B-ct2-int8".into()),
+            local_reasoning_effort: Some("NONE".into()),
+            live_max_open: Some(6.0),
+            vod_audio_filter: Some("".into()),
+            ..Settings::default()
+        }
+        .normalized()
+        .unwrap();
+        assert_eq!(s.translator.as_deref(), Some("nmt"));
+        assert_eq!(s.nmt_url.as_deref(), Some("http://nmt:8765/translate"));
+        assert_eq!(s.local_reasoning_effort.as_deref(), Some("none"));
+        assert_eq!(s.vod_audio_filter.as_deref(), Some(""));
+
+        assert!(Settings { translator: Some("yahoo".into()), ..Settings::default() }.normalized().is_err());
+        assert!(Settings { nmt_url: Some("ftp://x".into()), ..Settings::default() }.normalized().is_err());
+        assert!(Settings { live_max_open: Some(99.0), ..Settings::default() }.normalized().is_err());
+        assert!(Settings { nmt_model: Some("../evil".into()), ..Settings::default() }.normalized().is_err());
+    }
+
+    #[test]
+    fn settings_apply_overrides_translator_cfg() {
+        let mut cfg = TranslatorCfg {
+            kind: "nmt".into(),
+            local_url: "http://127.0.0.1:11434/v1".into(),
+            local_model: "qwen".into(),
+            local_key: None,
+            local_reasoning_effort: None,
+            nmt_url: "http://nmt:8765/translate".into(),
+            nmt_model: String::new(),
+            gemini_key: String::new(),
+            gemini_model: "gemini-2.5-flash".into(),
+            llm_instruction: None,
+        };
+        let s = Settings {
+            translator: Some("local".into()),
+            local_model: Some("qwen3.5:4b".into()),
+            local_reasoning_effort: Some("none".into()),
+            llm_instruction: Some("Keep it casual.".into()),
+            ..Settings::default()
+        };
+        cfg.apply(&s);
+        assert_eq!(cfg.kind, "local");
+        assert_eq!(cfg.local_model, "qwen3.5:4b");
+        assert_eq!(cfg.local_reasoning_effort.as_deref(), Some("none"));
+        assert_eq!(cfg.llm_instruction.as_deref(), Some("Keep it casual."));
+        assert_eq!(cfg.nmt_url, "http://nmt:8765/translate");
+    }
 
     #[test]
     fn cache_evicts_oldest_entry() {

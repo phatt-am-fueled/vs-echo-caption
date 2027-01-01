@@ -55,6 +55,7 @@
   const modelMissing = $('modelMissing'), modelDownloadBtn = $('modelDownloadBtn');
   const modelsBtn = $('modelsBtn'), modelsModal = $('modelsModal'), modelsClose = $('modelsClose');
   const modelsList = $('modelsList'), modelsMsg = $('modelsMsg'), modelFileIn = $('modelFileIn');
+  const customBtn = $('customBtn'), customModal = $('customModal'), customClose = $('customClose');
   const meterFill = $('meterFill'), meterDb = $('meterDb'), meterState = $('meterState');
   const perfStat = $('perfStat');
   const infoBtn = $('infoBtn'), infoPop = $('infoPop'), historyBtn = $('historyBtn');
@@ -192,6 +193,10 @@
       while (trCache.size > TR_CACHE_MAX) trCache.delete(trCache.keys().next().value);
       localStorage.setItem(TR_CACHE_KEY, JSON.stringify(Array.from(trCache)));
     } catch (e) {}
+  }
+  function clearClientTrCache() {
+    trCache = new Map();
+    try { localStorage.removeItem(TR_CACHE_KEY); } catch (e) {}
   }
   function trCacheGet(key) {
     const c = loadTrCache();
@@ -2064,6 +2069,211 @@
     showModelsMsg('');
   }
 
+  // ---------- custom runtime settings (server-persisted, applied without restart) ----------
+  function showCustomMsg(text, kind) {
+    const el = $('cMsg');
+    if (!el) return;
+    if (!text) { el.hidden = true; el.textContent = ''; el.className = 'models-msg'; return; }
+    el.hidden = false;
+    el.textContent = text;
+    el.className = 'models-msg' + (kind === 'err' ? ' err' : kind === 'ok' ? ' ok' : '');
+  }
+
+  function fillNmtModels(models, selected) {
+    const sel = $('cNmtModel');
+    if (!sel) return;
+    const cur = (selected != null ? String(selected) : sel.value) || '';
+    const names = [];
+    (Array.isArray(models) ? models : []).forEach((m) => {
+      if (typeof m === 'string' && m && names.indexOf(m) === -1) names.push(m);
+    });
+    sel.replaceChildren();
+    const auto = document.createElement('option');
+    auto.value = '';
+    auto.textContent = names.length ? '(service default)' : '(service not reachable)';
+    sel.appendChild(auto);
+    names.forEach((name) => {
+      const o = document.createElement('option');
+      o.value = name;
+      o.textContent = name;
+      sel.appendChild(o);
+    });
+    if (cur && names.indexOf(cur) === -1) {
+      const o = document.createElement('option');
+      o.value = cur;
+      o.textContent = cur;
+      sel.appendChild(o);
+    }
+    sel.value = cur;
+    const hint = $('cNmtHint');
+    if (hint) hint.textContent = names.length ? names.length + ' model(s) available on the NMT service' : 'Could not reach the NMT service /models endpoint — check the URL above';
+  }
+
+  function syncCustomProvider() {
+    const p = $('cProvider').value;
+    document.querySelectorAll('#customModal .cgroup').forEach((g) => {
+      g.hidden = g.getAttribute('data-provider') !== p;
+    });
+  }
+
+  function applyCustomData(data) {
+    if (!data) return;
+    const setVal = (id, v) => { const el = $(id); if (el) el.value = v == null ? '' : String(v); };
+    setVal('cProvider', data.translator || 'nmt');
+    setVal('cNmtUrl', data.nmt_url || '');
+    fillNmtModels(data.nmt_models || [], data.nmt_model || '');
+    setVal('cLocalUrl', data.local_url || '');
+    setVal('cLocalModel', data.local_model || '');
+    setVal('cLocalKey', data.local_key || '');
+    setVal('cLocalEffort', data.local_reasoning_effort || '');
+    setVal('cInstruction', data.llm_instruction || '');
+    setVal('cGeminiModel', data.gemini_model || '');
+    setVal('cGeminiKey', data.gemini_key || '');
+    setVal('cLiveMax', data.live_max_open != null ? data.live_max_open : '');
+    setVal('cVodFilter', data.vod_audio_filter || '');
+    syncCustomProvider();
+    const active = $('customActive');
+    if (active) active.textContent = data.label ? 'Active: ' + data.label + '.' : '';
+  }
+
+  function customFormSettings() {
+    const val = (id) => String(($(id) && $(id).value) || '').trim();
+    const effort = val('cLocalEffort');
+    const liveRaw = val('cLiveMax');
+    const live = liveRaw === '' ? null : Number(liveRaw);
+    return {
+      translator: $('cProvider').value,
+      nmt_url: val('cNmtUrl') || null,
+      nmt_model: $('cNmtModel').value || null,
+      local_url: val('cLocalUrl') || null,
+      local_model: val('cLocalModel') || null,
+      local_key: val('cLocalKey') || null,
+      local_reasoning_effort: effort || null,
+      gemini_model: val('cGeminiModel') || null,
+      gemini_key: val('cGeminiKey') || null,
+      llm_instruction: String(($('cInstruction') && $('cInstruction').value) || '').trim() || null,
+      live_max_open: (liveRaw !== '' && isFinite(live)) ? live : null,
+      vod_audio_filter: val('cVodFilter'),
+    };
+  }
+
+  async function loadCustomSettings() {
+    showCustomMsg('');
+    try {
+      const res = await fetch('/api/settings');
+      let data = null;
+      try { data = await res.json(); } catch (e) {}
+      if (!res.ok || !data) throw new Error((data && data.error) || ('HTTP ' + res.status));
+      applyCustomData(data);
+      return data;
+    } catch (e) {
+      showCustomMsg('Could not load settings: ' + (e && e.message ? e.message : e), 'err');
+      return null;
+    }
+  }
+
+  async function refreshNmtModels() {
+    try {
+      const res = await fetch('/api/settings');
+      let data = null;
+      try { data = await res.json(); } catch (e) {}
+      if (!res.ok || !data) throw new Error((data && data.error) || ('HTTP ' + res.status));
+      fillNmtModels(data.nmt_models || [], $('cNmtModel').value);
+    } catch (e) {
+      showCustomMsg('Could not refresh NMT models: ' + (e && e.message ? e.message : e), 'err');
+    }
+  }
+
+  async function saveCustomSettings() {
+    const saveBtn = $('cSave');
+    const body = customFormSettings();
+    if (body.live_max_open !== null && (!isFinite(body.live_max_open) || body.live_max_open < 0 || body.live_max_open > 60)) {
+      showCustomMsg('Live max open must be between 0 and 60 seconds', 'err');
+      return;
+    }
+    saveBtn.disabled = true;
+    showCustomMsg('Saving and applying…', '');
+    try {
+      const res = await fetch('/api/settings', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      });
+      let data = null;
+      try { data = await res.json(); } catch (e) {}
+      if (!res.ok || !data) throw new Error((data && data.error) || ('HTTP ' + res.status));
+      applyCustomData(data);
+      clearClientTrCache();
+      const w = data.warmup;
+      if (w && w.ok === false) showCustomMsg('Saved, but the warm-up translation failed: ' + (w.error || 'error'), 'err');
+      else showCustomMsg('Saved and applied' + (w && w.ms ? ' (warm-up ' + w.ms + ' ms)' : '') + ' — ' + (data.label || data.translator), 'ok');
+    } catch (e) {
+      showCustomMsg('Save failed: ' + (e && e.message ? e.message : e), 'err');
+    } finally {
+      saveBtn.disabled = false;
+    }
+  }
+
+  async function resetCustomSettings() {
+    if (!window.confirm('Reset custom settings to the environment defaults from compose.yaml?')) return;
+    const resetBtn = $('cReset');
+    resetBtn.disabled = true;
+    showCustomMsg('Resetting…', '');
+    try {
+      const res = await fetch('/api/settings/reset', { method: 'POST' });
+      let data = null;
+      try { data = await res.json(); } catch (e) {}
+      if (!res.ok || !data) throw new Error((data && data.error) || ('HTTP ' + res.status));
+      applyCustomData(data);
+      clearClientTrCache();
+      showCustomMsg('Reset to environment defaults — ' + (data.label || data.translator), 'ok');
+    } catch (e) {
+      showCustomMsg('Reset failed: ' + (e && e.message ? e.message : e), 'err');
+    } finally {
+      resetBtn.disabled = false;
+    }
+  }
+
+  async function testCustomSettings() {
+    const out = $('cTestOut');
+    const btn = $('cTestBtn');
+    const text = String(($('cTestText') && $('cTestText').value) || '').trim();
+    if (!text) { out.textContent = 'Enter text to test'; return; }
+    btn.disabled = true;
+    out.textContent = 'Testing…';
+    try {
+      const res = await fetch('/api/settings/test', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          settings: customFormSettings(),
+          text: text,
+          from: settings.from === 'auto' ? 'ja' : settings.from,
+          to: settings.to,
+        }),
+      });
+      let data = null;
+      try { data = await res.json(); } catch (e) {}
+      if (!res.ok || !data) throw new Error((data && data.error) || ('HTTP ' + res.status));
+      out.textContent = (data.text || '') + ' (' + data.ms + ' ms)';
+    } catch (e) {
+      out.textContent = 'Test failed: ' + (e && e.message ? e.message : e);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function openCustomModal() {
+    if (!customModal) return;
+    customModal.hidden = false;
+    showCustomMsg('');
+    const out = $('cTestOut');
+    if (out) out.textContent = '';
+    loadCustomSettings();
+  }
+  function closeCustomModal() {
+    if (!customModal) return;
+    customModal.hidden = true;
+    showCustomMsg('');
+  }
+
   function bindUI() {
     $('openBtn').addEventListener('click', () => loadSource(urlInput.value));
     urlInput.addEventListener('input', updateUrlClear);
@@ -2097,6 +2307,14 @@
     modelsBtn.addEventListener('click', openModelsModal);
     modelsClose.addEventListener('click', closeModelsModal);
     modelsModal.addEventListener('click', (e) => { if (e.target === modelsModal) closeModelsModal(); });
+    customBtn.addEventListener('click', openCustomModal);
+    customClose.addEventListener('click', closeCustomModal);
+    customModal.addEventListener('click', (e) => { if (e.target === customModal) closeCustomModal(); });
+    $('cProvider').addEventListener('change', syncCustomProvider);
+    $('cNmtRefresh').addEventListener('click', refreshNmtModels);
+    $('cSave').addEventListener('click', saveCustomSettings);
+    $('cReset').addEventListener('click', resetCustomSettings);
+    $('cTestBtn').addEventListener('click', testCustomSettings);
     modelFileIn.addEventListener('change', (e) => {
       const f = e.target.files && e.target.files[0];
       e.target.value = '';
@@ -2180,6 +2398,7 @@
     });
     document.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape' && e.key !== 'Esc') return;
+      if (customModal && !customModal.hidden) { closeCustomModal(); return; }
       if (modelsModal && !modelsModal.hidden) { closeModelsModal(); return; }
       if (infoOpen) setInfoOpen(false);
       if (fauxFsEl) { e.preventDefault(); exitFauxFullscreen(); return; }

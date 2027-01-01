@@ -19,7 +19,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 WORKDIR /app
 COPY --from=build /src/target/release/vs-echo-caption-server /usr/local/bin/vs-echo-caption-server
 COPY public /app/public
-RUN chown -R app:app /app/public
+RUN mkdir -p /app/data && chown -R app:app /app/public /app/data
 ENV HOST=0.0.0.0 PORT=8787
 EXPOSE 8787
 USER app
