@@ -196,13 +196,13 @@
       <section class="msection" aria-label="Translation model">
         <div class="msub-head">
           <h3 class="msection-title">Current model</h3>
-          <button id="cMeterInfo" class="msection-info" type="button" aria-label="How are Quality, Speed and RAM estimated?" title="How are Quality, Speed and RAM estimated?">ⓘ</button>
+          <button id="cMeterInfo" class="msection-info" type="button" aria-label="How are test scores and estimates measured?" title="How are test scores and estimates measured?">ⓘ</button>
         </div>
         <div id="cCurrent" class="tmodel-current"></div>
-        <p id="cMeterHint" class="modal-hint" hidden>Quality and Speed are estimates from the model type and size (higher is better); RAM is local resource use — RAM + VRAM in this machine (green = lighter, red = heavier).</p>
+        <p id="cMeterHint" class="modal-hint" hidden><b>Tested</b> models show a measured ja→th benchmark: chrF-6 against a Google Translate reference (higher is better) and median latency per line, from 99 ASR lines in 10 random one-minute chunks of a Japanese stream. Other models show <b>estimates</b> from model type and size: Quality, Speed and local RAM/VRAM use (green = lighter, red = heavier).</p>
         <div class="msub-head msub-head-gap">
           <h3 class="msection-title">Other models</h3>
-          <span class="msub-note">Ranked by quality → speed → RAM</span>
+          <span class="msub-note" title="Tested models use their measured ja→th benchmark; untested models use quality, speed and RAM estimates">Tested first · then estimates</span>
         </div>
         <div id="cList" class="tmodel-list" role="listbox" aria-label="Other ready translation models"></div>
         <p id="cMsg" class="models-msg" role="status" hidden></p>

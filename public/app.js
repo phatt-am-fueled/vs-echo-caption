@@ -2195,6 +2195,38 @@
   const SPEED_TEXT = { 1: 'Slowest', 2: 'Slow', 3: 'Medium', 4: 'Fast', 5: 'Fastest' };
   const QUALITY_TEXT = { 1: 'Basic', 2: 'Fair', 3: 'Good', 4: 'High', 5: 'Best' };
 
+  // Measured ja→th result shown on models that were benchmarked (replaces the estimate meters).
+  function buildBenchmarkStrip(b) {
+    const pair = b.pair || 'ja→th';
+    const chrf = Number(b.chrf);
+    const med = Number(b.median_ms);
+    const p95 = Number(b.p95_ms);
+    const lines = Number(b.lines) || 0;
+    const total = Number(b.total_sec);
+    const fmtSec = (ms) => Number.isFinite(ms) ? (ms / 1000).toFixed(2) + ' s/line' : '—';
+    const wrap = document.createElement('span');
+    wrap.className = 'tmodel-bench';
+    wrap.title = 'Tested ' + pair + ': chrF-6 ' + (Number.isFinite(chrf) ? chrf.toFixed(1) : '—')
+      + ' against a Google Translate reference on ' + lines + ' ASR lines (higher is better); median '
+      + (Number.isFinite(med) ? (med / 1000).toFixed(2) : '—') + ' s/line, p95 '
+      + (Number.isFinite(p95) ? (p95 / 1000).toFixed(2) : '—') + ' s'
+      + (Number.isFinite(total) ? ', ' + total.toFixed(1) + ' s total for 10 one-minute chunks' : '') + '.';
+    const tag = document.createElement('span');
+    tag.className = 'tbench-tag';
+    tag.textContent = 'Tested ' + pair;
+    const score = document.createElement('span');
+    score.className = 'tbench-score';
+    score.textContent = 'chrF ' + (Number.isFinite(chrf) ? chrf.toFixed(1) : '—');
+    const speed = document.createElement('span');
+    speed.className = 'tbench-speed';
+    speed.textContent = fmtSec(med);
+    const vals = document.createElement('span');
+    vals.className = 'tbench-vals';
+    vals.appendChild(score); vals.appendChild(speed);
+    wrap.appendChild(tag); wrap.appendChild(vals);
+    return wrap;
+  }
+
   function buildModelCard(m, opts) {
     opts = opts || {};
     const hero = !!opts.hero;
@@ -2215,7 +2247,7 @@
       const rank = document.createElement('span');
       rank.className = 'tmodel-rank';
       rank.textContent = '#' + opts.rank;
-      rank.title = 'Ranked by quality, then speed, then local resource use';
+      rank.title = 'Ranked by test score when available, then speed, then local resource use';
       top.appendChild(rank);
     }
     const name = document.createElement('span');
@@ -2234,11 +2266,13 @@
     note.className = 'tmodel-note';
     note.textContent = m.note || '';
     info.appendChild(note);
-    if (m.quality || m.speed || m.resource) {
+    if (m.benchmark) {
+      info.appendChild(buildBenchmarkStrip(m.benchmark));
+    } else if (m.quality || m.speed || m.resource) {
       const meters = document.createElement('span');
       meters.className = 'tmodel-meters';
-      meters.appendChild(modelMeter('Quality', m.quality, 'qual', 'Translation quality estimate: ' + (QUALITY_TEXT[m.quality] || m.quality)));
-      meters.appendChild(modelMeter('Speed', m.speed, 'speed', 'Translation speed estimate: ' + (SPEED_TEXT[m.speed] || m.speed)));
+      meters.appendChild(modelMeter('Quality', m.quality, 'qual', 'Estimated translation quality: ' + (QUALITY_TEXT[m.quality] || m.quality)));
+      meters.appendChild(modelMeter('Speed', m.speed, 'speed', 'Estimated translation speed: ' + (SPEED_TEXT[m.speed] || m.speed)));
       meters.appendChild(modelMeter('RAM', m.resource, 'res', 'Local resource use (RAM/VRAM): ' + (METER_TEXT[m.resource] || m.resource) + ' — green is lighter, red is heavier'));
       info.appendChild(meters);
     }
