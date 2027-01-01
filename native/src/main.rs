@@ -950,25 +950,95 @@ fn clean_llm_output(s: &str) -> String {
     t.trim().trim_matches('"').trim().to_string()
 }
 
-async fn fetch_translation_local(http: &reqwest::Client, cfg: &TranslatorCfg, text: &str, from: &str, to: &str) -> Result<String, String> {
+// Dedicated translation models expect their own prompt format (a generic "translate from X to Y"
+// instruction makes plamo answer in English, and the HF Hy-MT3 GGUF template needs a bare instruction).
+fn local_model_family(model: &str) -> &'static str {
+    let m = model.to_ascii_lowercase();
+    if m.contains("plamo-3-translate") {
+        "plamo"
+    } else if m.contains("hy-mt3") {
+        "hy-mt3"
+    } else {
+        "generic"
+    }
+}
+
+fn local_text_context(context: Option<&str>) -> Option<String> {
+    context
+        .map(|c| c.trim())
+        .filter(|c| !c.is_empty())
+        .map(|c| c.chars().take(400).collect::<String>())
+}
+
+fn local_chat_payload(cfg: &TranslatorCfg, text: &str, from: &str, to: &str, context: Option<&str>) -> Value {
+    let model = cfg.local_model.trim();
+    let family = local_model_family(model);
+    let ctx = local_text_context(context);
+    let messages = match family {
+        "plamo" => {
+            let mut sys = format!("[plamo-translate]\ntarget_lang={to}");
+            if from != "auto" {
+                sys.push_str(&format!("\nsource_lang={from}"));
+            }
+            json!([
+                { "role": "system", "content": sys },
+                { "role": "user", "content": text }
+            ])
+        }
+        "hy-mt3" => {
+            let mut prompt = format!(
+                "Translate the following text into {}. Note that you should only output the translated result without any additional explanation:\n\n{}",
+                lang_name(to),
+                text
+            );
+            if let Some(c) = &ctx {
+                prompt = format!(
+                    "Previous subtitle line (context only, do not translate or repeat it): {c}\n{prompt}"
+                );
+            }
+            if let Some(extra) = cfg.llm_instruction.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                prompt.push_str(&format!("\nAdditional instruction: {extra}"));
+            }
+            json!([{ "role": "user", "content": prompt }])
+        }
+        _ => {
+            let mut sys = llm_system_prompt(from, to, cfg.llm_instruction.as_deref());
+            if let Some(c) = &ctx {
+                sys.push_str(&format!(
+                    " For context only, the previous subtitle line was: {c}. Translate only the user's current text; never translate or repeat the previous line."
+                ));
+            }
+            json!([
+                { "role": "system", "content": sys },
+                { "role": "user", "content": text }
+            ])
+        }
+    };
+    let mut body = json!({
+        "model": model,
+        "stream": false,
+        "temperature": 0,
+        "messages": messages
+    });
+    if family == "plamo" {
+        body["stop"] = json!(["<|plamo:tag|>", "<|plamo:bos|>"]);
+    }
+    if family == "generic" {
+        if let Some(effort) = &cfg.local_reasoning_effort {
+            body["reasoning_effort"] = json!(effort);
+        }
+    }
+    body
+}
+
+async fn fetch_translation_local(http: &reqwest::Client, cfg: &TranslatorCfg, text: &str, from: &str, to: &str, context: Option<&str>) -> Result<String, String> {
     let base = cfg.local_url.trim_end_matches('/');
     let url = if base.ends_with("/chat/completions") {
         base.to_string()
     } else {
         format!("{base}/chat/completions")
     };
-    let mut body = json!({
-        "model": cfg.local_model,
-        "stream": false,
-        "temperature": 0,
-        "messages": [
-            { "role": "system", "content": llm_system_prompt(from, to, cfg.llm_instruction.as_deref()) },
-            { "role": "user", "content": text }
-        ]
-    });
-    if let Some(effort) = &cfg.local_reasoning_effort {
-        body["reasoning_effort"] = json!(effort);
-    }
+    let body = local_chat_payload(cfg, text, from, to, context);
     let mut req = http.post(&url).timeout(Duration::from_secs(30)).json(&body);
     if let Some(k) = &cfg.local_key {
         req = req.bearer_auth(k);
@@ -1130,8 +1200,12 @@ fn force_fallback() -> bool {
 /// attempt is bounded so a dead network cannot hold the request handler open indefinitely.
 /// (TINYASR_FORCE_FALLBACK=1 skips the primary, for testing the fallback path.)
 async fn fetch_translation(http: &reqwest::Client, tcfg: &TranslatorCfg, text: &str, from: &str, to: &str) -> Result<String, String> {
+    fetch_translation_with_context(http, tcfg, text, from, to, None).await
+}
+
+async fn fetch_translation_with_context(http: &reqwest::Client, tcfg: &TranslatorCfg, text: &str, from: &str, to: &str, context: Option<&str>) -> Result<String, String> {
     match tcfg.kind.as_str() {
-        "local" => return fetch_translation_local(http, tcfg, text, from, to).await,
+        "local" => return fetch_translation_local(http, tcfg, text, from, to, context).await,
         "nmt" => return fetch_translation_nmt(http, tcfg, text, from, to).await,
         "gemini" => return fetch_translation_gemini(http, tcfg, text, from, to).await,
         _ => {}
@@ -1278,6 +1352,8 @@ struct TrReq {
     text: Option<String>,
     from: Option<String>,
     to: Option<String>,
+    /// Previous subtitle line (source language) for local LLM context; never translated or shown.
+    context: Option<String>,
 }
 
 async fn translate_handler(State(st): State<AppState>, Json(req): Json<TrReq>) -> Response {
@@ -1319,7 +1395,11 @@ async fn translate_handler(State(st): State<AppState>, Json(req): Json<TrReq>) -
     if from != "auto" && from == to {
         return Json(json!({ "text": text, "from": from, "to": to, "same": true })).into_response();
     }
-    let cache_key = format!("{from}\u{1}{to}\u{1}{text}");
+    let context = req.context.map(|c| c.trim().chars().take(400).collect::<String>()).filter(|c| !c.is_empty());
+    let cache_key = match &context {
+        Some(c) => format!("{from}\u{1}{to}\u{1}{text}\u{1}ctx\u{1}{c}"),
+        None => format!("{from}\u{1}{to}\u{1}{text}"),
+    };
     {
         let mut c = st.cache.lock().await;
         if let Some(hit) = cache_get(&mut c, &cache_key) {
@@ -1327,7 +1407,7 @@ async fn translate_handler(State(st): State<AppState>, Json(req): Json<TrReq>) -
         }
     }
     let tcfg = st.translator.read().unwrap().clone();
-    match fetch_translation(&st.http, &tcfg, &text, &from, &to).await {
+    match fetch_translation_with_context(&st.http, &tcfg, &text, &from, &to, context.as_deref()).await {
         Ok(out) => {
             let mut c = st.cache.lock().await;
             cache_put(&mut c, cache_key, out.clone());
@@ -2313,6 +2393,41 @@ fn finalize_vod_captions(mut captions: Vec<(f64, f64, String)>) -> Vec<(f64, f64
     out
 }
 
+const VOD_MERGE_MAX_GAP: f64 = 0.6;
+const VOD_MERGE_SHORT_SECS: f64 = 1.0;
+const VOD_MERGE_SHORT_CHARS: usize = 8;
+
+// Consecutive very short captions ("えっ" + "そうなんだ。") flash by faster than anyone can read.
+// Join them into one caption when they are close in time and still fit the overlay limits.
+fn merge_short_adjacent_captions(captions: Vec<(f64, f64, String)>) -> Vec<(f64, f64, String)> {
+    let mut out: Vec<(f64, f64, String)> = Vec::new();
+    for (s, e, t) in captions {
+        if let Some(last) = out.last_mut() {
+            let gap = s - last.1;
+            let dur_a = last.1 - last.0;
+            let dur_b = e - s;
+            let len_a = caption_visible_len(&last.2);
+            let len_b = caption_visible_len(&t);
+            let combined_dur = e - last.0;
+            let short = dur_a < VOD_MERGE_SHORT_SECS || len_a < VOD_MERGE_SHORT_CHARS
+                || dur_b < VOD_MERGE_SHORT_SECS || len_b < VOD_MERGE_SHORT_CHARS;
+            if gap >= -0.05
+                && gap <= VOD_MERGE_MAX_GAP
+                && short
+                && len_a + len_b <= VOD_MAX_CAPTION_CHARS
+                && combined_dur <= VOD_MAX_CAPTION_SECS
+            {
+                let merged = join_caption_text(&last.2, &t);
+                last.1 = e;
+                last.2 = merged;
+                continue;
+            }
+        }
+        out.push((s, e, t));
+    }
+    out
+}
+
 fn parse_vod_audio_filter(raw: &str) -> Option<String> {
     let f = raw.trim();
     if f.is_empty() || f.eq_ignore_ascii_case("none") || f.eq_ignore_ascii_case("off") {
@@ -2703,6 +2818,7 @@ fn vod_transcribe_blocking(
         finalized[i].2 = trim_dup_prefix(&prev, &cur);
     }
     repair_word_splits(&mut finalized);
+    finalized = merge_short_adjacent_captions(finalized);
     let mut segments: Vec<Value> = Vec::with_capacity(finalized.len());
     for (s, e, part) in finalized {
         segments.push(json!({
@@ -3357,7 +3473,7 @@ async fn run(cfg: Config) -> Result<(), String> {
         let http_warm = http.clone();
         let tcfg_warm = translator_cfg.clone();
         tokio::spawn(async move {
-            let _ = fetch_translation(&http_warm, &tcfg_warm, "こんにちは", "ja", "th").await;
+            let _ = fetch_translation_with_context(&http_warm, &tcfg_warm, "こんにちは", "ja", "th", None).await;
         });
     }
 
@@ -3688,5 +3804,78 @@ mod tests {
         assert!(check_selftest_words(&garbled).is_err());
         assert!(check_selftest_words(&[]).is_err());
         assert_eq!(selftest_pcm().len(), 2 * 16000);
+    }
+
+    fn test_cfg(model: &str) -> TranslatorCfg {
+        TranslatorCfg {
+            kind: "local".to_string(),
+            local_url: "http://127.0.0.1:11434/v1".to_string(),
+            local_model: model.to_string(),
+            local_key: None,
+            local_reasoning_effort: Some("none".to_string()),
+            nmt_url: String::new(),
+            nmt_model: String::new(),
+            gemini_key: String::new(),
+            gemini_model: String::new(),
+            llm_instruction: None,
+        }
+    }
+
+    #[test]
+    fn local_payload_uses_model_specific_prompt_formats() {
+        // plamo-3-translate wants its bracketed control header and its own stop tokens.
+        let plamo = local_chat_payload(&test_cfg("hf.co/pfnet/plamo-3-translate-2b-GGUF:Q4_K_M"), "こんにちは。", "ja", "th", Some("前の文。"));
+        assert_eq!(plamo["messages"][0]["role"], "system");
+        assert_eq!(plamo["messages"][0]["content"], "[plamo-translate]\ntarget_lang=th\nsource_lang=ja");
+        assert_eq!(plamo["messages"][1]["content"], "こんにちは。");
+        assert_eq!(plamo["stop"][0], "<|plamo:tag|>");
+        assert!(plamo.get("reasoning_effort").is_none());
+        let plamo_auto = local_chat_payload(&test_cfg("plamo-3-translate-0.8b"), "こんにちは。", "auto", "th", None);
+        assert_eq!(plamo_auto["messages"][0]["content"], "[plamo-translate]\ntarget_lang=th");
+
+        // Hy-MT3 gets a bare instruction in the user turn (no system message).
+        let hy = local_chat_payload(&test_cfg("hy-mt3:1.8b-q4"), "お姉さんいいな。", "ja", "th", None);
+        assert!(hy["messages"].as_array().unwrap().len() == 1);
+        assert_eq!(hy["messages"][0]["role"], "user");
+        assert!(hy["messages"][0]["content"].as_str().unwrap().contains("Translate the following text into Thai."));
+        assert!(hy["messages"][0]["content"].as_str().unwrap().ends_with("お姉さんいいな。"));
+
+        // Generic chat models keep the existing system prompt and get the previous line as context only.
+        let generic = local_chat_payload(&test_cfg("qwen3.5:4b"), "軽減っていうのが。", "ja", "th", Some("ダメージ軽減っていうのが。"));
+        assert_eq!(generic["messages"][0]["role"], "system");
+        let sys = generic["messages"][0]["content"].as_str().unwrap();
+        assert!(sys.contains("from Japanese to Thai"));
+        assert!(sys.contains("previous subtitle line was: ダメージ軽減っていうのが。"));
+        assert_eq!(generic["messages"][1]["content"], "軽減っていうのが。");
+        assert_eq!(generic["reasoning_effort"], "none");
+    }
+
+    #[test]
+    fn short_adjacent_captions_merge_within_limits() {
+        let merged = merge_short_adjacent_captions(vec![
+            (1.0, 1.4, "えっ?".to_string()),
+            (1.6, 2.2, "そうなんだ。".to_string()),
+            (3.2, 5.0, "次の長い文です。".to_string()),
+            (6.0, 6.4, "あ、".to_string()),
+            (7.5, 7.9, "遠い。".to_string()),
+        ]);
+        assert_eq!(merged.len(), 4);
+        assert_eq!(merged[0], (1.0, 2.2, "えっ?そうなんだ。".to_string()));
+        assert_eq!(merged[1], (3.2, 5.0, "次の長い文です。".to_string()));
+        assert_eq!(merged[2], (6.0, 6.4, "あ、".to_string()));
+        assert_eq!(merged[3], (7.5, 7.9, "遠い。".to_string()));
+        // Long captions are not joined even when close together.
+        let keep = merge_short_adjacent_captions(vec![
+            (1.0, 2.5, "そこそこ長い文章の最初の部分です。".to_string()),
+            (2.7, 4.0, "その後に続く二つ目の文章です。".to_string()),
+        ]);
+        assert_eq!(keep.len(), 2);
+        // The char cap still applies: captions that would exceed 44 visible chars stay separate.
+        let capped = merge_short_adjacent_captions(vec![
+            (1.0, 1.2, "あいうえおかきくけこさしすせそたちつてと".to_string()),
+            (1.3, 1.5, "なにぬねのはひふへほまみむめもやゆよらりるれろわをん".to_string()),
+        ]);
+        assert_eq!(capped.len(), 2);
+        assert!(capped.iter().all(|(_, _, t)| caption_visible_len(t) <= VOD_MAX_CAPTION_CHARS));
     }
 }

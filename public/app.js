@@ -67,6 +67,10 @@
   const VOD_CHUNK = 60;          // seconds of audio per pre-translation chunk
   const VOD_LOOKAHEAD = 180;     // pre-translate this many seconds ahead of the playhead
   const VOD_MIN_AHEAD = 36;      // when < 20% of the 3-min lookahead remains, extend the horizon
+  const VOD_CAPTION_MAX_CHARS = 44; // visible chars kept on the single-line VOD overlay (Thai expands ~2x vs Japanese)
+  const VOD_READ_CPS = 17;       // comfortable Thai reading speed (visible chars per second)
+  const VOD_HOLD_MAX_EXTRA = 2.0; // seconds a translated caption may linger after speech so it stays readable
+  const VOD_HOLD_MAX_SECS = 6.5;  // upper bound for any caption's display time (matches the server caption cap)
   const MAX_FINALS = 3;          // finalized sentences visible in the overlay at once
   const PARTIAL_MIN_GAP = 500;   // min ms between live (partial) translation updates (measured from completion)
   const MAX_PARTIAL_TRANSLATE = 160; // translate at most this many trailing chars of a long, still-open sentence
@@ -212,17 +216,19 @@
   }
 
   // ---------- translation (via local /api/translate proxy) ----------
-  async function translate(text, target, signal, fromOverride) {
+  async function translate(text, target, signal, fromOverride, context) {
     const to = (typeof target === 'string' && TARGET_RE.test(target)) ? target : 'th';
     const from = fromOverride || settings.from || 'ja';
     if (from !== 'auto' && to.toLowerCase() === from.toLowerCase()) return text;
     const cacheKey = from + '|' + to + '|' + text;
     const hit = trCacheGet(cacheKey);
     if (hit !== null) return hit;
+    const payload = { text: text, from: from, to: to };
+    if (context && String(context).trim()) payload.context = String(context).trim();
     const res = await fetch('/api/translate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: text, from: from, to: to }),
+      body: JSON.stringify(payload),
       signal: signal,
     });
     let data = null;
@@ -476,6 +482,45 @@
     const code = s.charCodeAt(cut);
     if (code >= 0xdc00 && code <= 0xdfff) cut--; // don't split a surrogate pair
     return '…' + s.slice(cut);
+  }
+
+  // Visible characters = everything except whitespace (combining Thai marks still count; close enough for limits).
+  function visibleCharCount(s) {
+    let n = 0;
+    for (const c of String(s || '')) { if (!/\s/.test(c)) n++; }
+    return n;
+  }
+
+  // Keep a translated VOD caption within one readable line (<= 44 visible chars), cutting at a Thai word
+  // boundary and marking the cut with an ellipsis. The transcript drawer keeps the full translation.
+  function fitVodCaption(s, max) {
+    const text = String(s || '');
+    const limit = Math.max(1, (max || VOD_CAPTION_MAX_CHARS));
+    if (visibleCharCount(text) <= limit) return text;
+    const budget = limit - 1; // room for the ellipsis
+    let out = '';
+    let count = 0;
+    try {
+      if (typeof Intl !== 'undefined' && Intl.Segmenter) {
+        const seg = new Intl.Segmenter('th', { granularity: 'word' });
+        for (const part of seg.segment(text)) {
+          const piece = part.segment;
+          const n = visibleCharCount(piece);
+          if (count + n > budget) break;
+          out += piece;
+          count += n;
+        }
+      }
+    } catch (e) { out = ''; count = 0; }
+    if (!out) {
+      for (const ch of Array.from(text)) {
+        const n = /\s/.test(ch) ? 0 : 1;
+        if (count + n > budget) break;
+        out += ch;
+        count += n;
+      }
+    }
+    return out.trimEnd() + '…';
   }
 
   // Live overlay is always a SINGLE line: the caption for the speech happening right now.
@@ -764,10 +809,32 @@
     return out;
   }
 
+  // Seconds a VOD caption should stay on screen: at least its speech span, extended into the following
+  // silence only as long as needed for comfortable reading (17 chars/sec, +2 s max, never overlapping
+  // the next caption and never beyond the 6.5 s caption bound).
+  function vodCaptionEndAt(segs, i) {
+    const s = segs[i];
+    let end = s.end;
+    const shown = s.th ? fitVodCaption(s.th, VOD_CAPTION_MAX_CHARS) : '';
+    if (!shown) return end;
+    const own = Math.max(0, end - s.start);
+    const need = visibleCharCount(shown) / VOD_READ_CPS;
+    if (need <= own) return end;
+    let hold = end + Math.min(need - own, VOD_HOLD_MAX_EXTRA);
+    hold = Math.min(hold, s.start + VOD_HOLD_MAX_SECS);
+    if (i + 1 < segs.length) hold = Math.min(hold, segs[i + 1].start - 0.05);
+    return Math.max(end, hold);
+  }
+
   function vodActiveSegments(t) {
     const segs = vodCollectSegments();
-    const act = segs.filter((s) => t >= s.start - 0.08 && t <= s.end + 0.08);
-    return act.slice(-1);
+    for (let i = segs.length - 1; i >= 0; i--) {
+      const s = segs[i];
+      if (s.start - 0.08 > t) continue;
+      if (t <= vodCaptionEndAt(segs, i) + 0.08) return [s];
+      return [];
+    }
+    return [];
   }
 
   function vodSubRows(doc) {
@@ -775,7 +842,7 @@
     const rows = [];
     const t = localVideo.currentTime || 0;
     for (const seg of vodActiveSegments(t)) {
-      const th = seg.th ? clipTail(seg.th, 260) : '';
+      const th = seg.th ? fitVodCaption(seg.th, VOD_CAPTION_MAX_CHARS) : '';
       const orig = clipTail(seg.text, 180);
       const row = subRow(doc, 'final', th, orig, !th && settings.translate);
       if (row) rows.push(row);
@@ -803,9 +870,12 @@
     }
     const t = localVideo.currentTime || 0;
     const frag = document.createDocumentFragment();
-    for (const h of segs.slice(-160)) {
+    const baseIdx = Math.max(0, segs.length - 160);
+    const shown = segs.slice(-160);
+    for (let si = 0; si < shown.length; si++) {
+      const h = shown[si];
       const item = document.createElement('div');
-      const active = t >= h.start - 0.08 && t <= h.end + 0.08;
+      const active = t >= h.start - 0.08 && t <= vodCaptionEndAt(segs, baseIdx + si) + 0.08;
       item.className = 'tr-item clickable' + (active ? ' is-live' : '');
       item.title = 'Seek to ' + fmtVodTime(h.start);
       const tm = document.createElement('div'); tm.className = 'tr-time';
@@ -897,7 +967,9 @@
         const key = fromLang + '|' + target + '|' + seg.text;
         if (vod.trCache.has(key)) { seg.th = vod.trCache.get(key); continue; }
         try {
-          const th = await translate(seg.text, target, undefined, fromLang);
+          const prev = idx > 1 ? list[idx - 2] : null;
+          const context = prev && prev.text && seg.start - prev.end <= 2.0 ? prev.text : undefined;
+          const th = await translate(seg.text, target, undefined, fromLang, context);
           if (!vod || vod.epoch !== epoch) return;
           seg.th = th;
           vod.trCache.set(key, th);
