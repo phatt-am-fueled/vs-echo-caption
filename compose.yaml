@@ -46,6 +46,7 @@ services:
       # - VS_LOCAL_MODEL=qwen3.5:4b
       # - VS_LOCAL_REASONING_EFFORT=none   # Ollama: disable thinking for fast subtitle translation
       # - VS_LOCAL_API_KEY=...            # if the local OpenAI-compatible server needs a bearer token
+      - VS_OLLAMA_URL=http://host.docker.internal:11434   # host Ollama used to list installed LLM models in the model picker
       # Cloud providers (not used while VS_TRANSLATOR=nmt):
       # - VS_TRANSLATOR=google            # free Google Translate web endpoints
       # - VS_TRANSLATOR=gemini            # Gemini API: also set GEMINI_API_KEY and optionally VS_GEMINI_MODEL

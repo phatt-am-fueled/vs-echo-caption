@@ -1404,16 +1404,12 @@ async fn settings_get_handler(State(st): State<AppState>) -> Json<Value> {
     Json(settings_json(&st).await)
 }
 
-async fn settings_save_handler(State(st): State<AppState>, Json(body): Json<Settings>) -> Response {
-    let settings = match body.normalized() {
-        Ok(s) => s,
-        Err(e) => return json_error(StatusCode::BAD_REQUEST, &e),
-    };
+async fn settings_apply_and_respond(st: &AppState, settings: Settings) -> Response {
     if let Err(e) = persist_settings(&st.settings_path, &settings) {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to save settings: {e}"));
     }
     let resolved = TranslatorCfg::resolved(&settings);
-    apply_runtime_settings(&st, settings, resolved.clone());
+    apply_runtime_settings(st, settings, resolved.clone());
     {
         let mut c = st.cache.lock().await;
         c.map.clear();
@@ -1423,9 +1419,241 @@ async fn settings_save_handler(State(st): State<AppState>, Json(body): Json<Sett
         Ok(ms) => json!({ "ok": true, "ms": ms }),
         Err(e) => json!({ "ok": false, "error": e }),
     };
-    let mut out = settings_json(&st).await;
+    let mut out = settings_json(st).await;
     out["warmup"] = warmup;
     Json(out).into_response()
+}
+
+async fn settings_save_handler(State(st): State<AppState>, Json(body): Json<Settings>) -> Response {
+    let settings = match body.normalized() {
+        Ok(s) => s,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, &e),
+    };
+    settings_apply_and_respond(&st, settings).await
+}
+
+// ---------------------------------------------------------------------------
+// Ready translation models on this machine (simple one-click model picker)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Serialize)]
+struct ReadyModel {
+    id: String,
+    provider: String,
+    model: String,
+    label: String,
+    note: String,
+    #[serde(skip_serializing)]
+    url: String,
+    #[serde(skip_serializing)]
+    reasoning_effort: Option<String>,
+    #[serde(skip_serializing)]
+    is_default: bool,
+}
+
+fn nmt_friendly_label(name: &str) -> String {
+    if let Some(rest) = name.strip_prefix("nllb-200-distilled-") {
+        let size = rest.split("-ct2").next().unwrap_or(rest);
+        return format!("NLLB-200 {size}");
+    }
+    name.to_string()
+}
+
+fn ollama_bases() -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    if let Ok(u) = std::env::var("VS_OLLAMA_URL") {
+        let u = u.trim().trim_end_matches('/').to_string();
+        if !u.is_empty() {
+            v.push(u);
+        }
+    }
+    for u in ["http://host.docker.internal:11434", "http://127.0.0.1:11434"] {
+        if !v.iter().any(|x| x == u) {
+            v.push(u.to_string());
+        }
+    }
+    v
+}
+
+/// Installed Ollama chat models at the first reachable Ollama endpoint: (base_url, [(name, size_bytes)]).
+async fn ollama_chat_models(http: &reqwest::Client) -> Option<(String, Vec<(String, u64)>)> {
+    for base in ollama_bases() {
+        let url = format!("{base}/api/tags");
+        let Ok(r) = http.get(&url).timeout(Duration::from_millis(1500)).send().await else { continue; };
+        if !r.status().is_success() {
+            continue;
+        }
+        let Ok(v) = r.json::<Value>().await else { continue; };
+        let mut out = Vec::new();
+        if let Some(arr) = v.get("models").and_then(|m| m.as_array()) {
+            for m in arr {
+                let name = m.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+                if name.is_empty() {
+                    continue;
+                }
+                let low = name.to_ascii_lowercase();
+                let family = m.pointer("/details/family").and_then(|x| x.as_str()).unwrap_or("").to_ascii_lowercase();
+                let families = m
+                    .pointer("/details/families")
+                    .and_then(|x| x.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(",").to_ascii_lowercase())
+                    .unwrap_or_default();
+                // Embedding models cannot translate chat text — leave them out of the picker.
+                if family.contains("bert") || families.contains("bert") || low.contains("embed") || low.contains("bge") {
+                    continue;
+                }
+                let size = m.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
+                out.push((name, size));
+            }
+        }
+        return Some((base, out));
+    }
+    None
+}
+
+async fn ready_translation_models(http: &reqwest::Client, nmt_url: &str) -> Vec<ReadyModel> {
+    let mut out: Vec<ReadyModel> = Vec::new();
+    // 1) Local NMT service models (installed under nmt-models/).
+    let nmt_url_clean = nmt_url.trim().to_string();
+    let u = nmt_url_clean.trim_end_matches('/');
+    let base = u.strip_suffix("/translate").unwrap_or(u).trim_end_matches('/');
+    let list_url = format!("{base}/models");
+    if let Ok(r) = http.get(&list_url).timeout(Duration::from_secs(2)).send().await {
+        if r.status().is_success() {
+            if let Ok(v) = r.json::<Value>().await {
+                let default_model = v.get("default").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let mut items: Vec<(String, u64)> = Vec::new();
+                if let Some(info) = v.get("info").and_then(|x| x.as_array()) {
+                    for it in info {
+                        let n = it.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+                        let sz = it.get("size_mb").and_then(|x| x.as_u64()).unwrap_or(0);
+                        if !n.is_empty() {
+                            items.push((n, sz));
+                        }
+                    }
+                }
+                if items.is_empty() {
+                    if let Some(arr) = v.get("models").and_then(|x| x.as_array()) {
+                        for x in arr {
+                            if let Some(n) = x.as_str() {
+                                items.push((n.to_string(), 0));
+                            }
+                        }
+                    }
+                }
+                // Default model first, the rest alphabetical.
+                items.sort_by(|a, b| {
+                    let da = a.0 == default_model;
+                    let db = b.0 == default_model;
+                    db.cmp(&da).then_with(|| a.0.cmp(&b.0))
+                });
+                for (name, size_mb) in items {
+                    let is_default = name == default_model;
+                    let mut note = String::from("Local NMT");
+                    if size_mb > 0 {
+                        note.push_str(&format!(" · {} MB", size_mb));
+                    }
+                    if is_default {
+                        note.push_str(" · default");
+                    }
+                    out.push(ReadyModel {
+                        id: format!("nmt:{name}"),
+                        provider: "nmt".to_string(),
+                        label: nmt_friendly_label(&name),
+                        note,
+                        model: name,
+                        url: nmt_url_clean.clone(),
+                        reasoning_effort: None,
+                        is_default,
+                    });
+                }
+            }
+        }
+    }
+    // 2) Ollama chat models installed on the host (usable via the local LLM provider).
+    if let Some((base, mut models)) = ollama_chat_models(http).await {
+        models.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, size) in models {
+            let low = name.to_ascii_lowercase();
+            let gb = if size > 0 {
+                format!(" · {:.1} GB", size as f64 / 1_073_741_824.0)
+            } else {
+                String::new()
+            };
+            // Thinking models (Qwen3.x on Ollama) need reasoning_effort=none for fast subtitle translation.
+            let effort = if low.contains("qwen3") { Some("none".to_string()) } else { None };
+            out.push(ReadyModel {
+                id: format!("ollama:{name}"),
+                provider: "local".to_string(),
+                label: name.clone(),
+                note: format!("Local LLM (Ollama){gb}"),
+                model: name,
+                url: format!("{base}/v1"),
+                reasoning_effort: effort,
+                is_default: false,
+            });
+        }
+    }
+    out
+}
+
+async fn translation_models_handler(State(st): State<AppState>) -> Json<Value> {
+    let cfg = st.translator.read().unwrap().clone();
+    let models = ready_translation_models(&st.http, &cfg.nmt_url).await;
+    let active = match cfg.kind.as_str() {
+        "nmt" => models
+            .iter()
+            .find(|m| {
+                m.provider == "nmt"
+                    && if cfg.nmt_model.trim().is_empty() { m.is_default } else { m.model == cfg.nmt_model }
+            })
+            .map(|m| m.id.clone()),
+        "local" => models
+            .iter()
+            .find(|m| m.provider == "local" && m.model == cfg.local_model)
+            .map(|m| m.id.clone()),
+        _ => None,
+    };
+    let active_label = active
+        .as_ref()
+        .and_then(|a| models.iter().find(|m| &m.id == a))
+        .map(|m| m.label.clone())
+        .unwrap_or_else(|| cfg.label());
+    Json(json!({ "active": active, "active_label": active_label, "models": models }))
+}
+
+#[derive(Deserialize)]
+struct SelectModelReq {
+    #[serde(default)]
+    id: Option<String>,
+}
+
+async fn translation_model_select_handler(State(st): State<AppState>, Json(req): Json<SelectModelReq>) -> Response {
+    let id = req.id.unwrap_or_default().trim().to_string();
+    if id.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "id is required");
+    }
+    let cfg_now = st.translator.read().unwrap().clone();
+    let models = ready_translation_models(&st.http, &cfg_now.nmt_url).await;
+    let Some(entry) = models.into_iter().find(|m| m.id == id) else {
+        return json_error(StatusCode::NOT_FOUND, &format!("model is not available on this machine: {id}"));
+    };
+    let mut settings = st.settings.read().unwrap().clone();
+    if entry.provider == "nmt" {
+        settings.translator = Some("nmt".to_string());
+        settings.nmt_url = Some(entry.url.clone());
+        settings.nmt_model = Some(entry.model.clone());
+    } else {
+        settings.translator = Some("local".to_string());
+        settings.local_url = Some(entry.url.clone());
+        settings.local_model = Some(entry.model.clone());
+        settings.local_reasoning_effort = entry.reasoning_effort.clone();
+    }
+    let settings = match settings.normalized() {
+        Ok(s) => s,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, &e),
+    };
+    settings_apply_and_respond(&st, settings).await
 }
 
 async fn settings_reset_handler(State(st): State<AppState>) -> Response {
@@ -3007,6 +3235,8 @@ async fn run(cfg: Config) -> Result<(), String> {
         .route("/api/settings", get(settings_get_handler).post(settings_save_handler))
         .route("/api/settings/reset", post(settings_reset_handler))
         .route("/api/settings/test", post(settings_test_handler))
+        .route("/api/translation-models", get(translation_models_handler))
+        .route("/api/translation-models/select", post(translation_model_select_handler))
         .route("/api/models", get(models_list_handler))
         .route("/api/models/upload", post(models_upload_handler).layer(DefaultBodyLimit::disable()))
         .route("/api/models/download", post(models_download_handler))
