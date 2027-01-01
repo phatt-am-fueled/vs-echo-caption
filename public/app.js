@@ -2065,6 +2065,8 @@
   function openModelsModal() {
     if (!modelsModal) return;
     modelsModal.hidden = false;
+    const hint = $('cMeterHint');
+    if (hint) hint.hidden = true;
     showModelsMsg('');
     loadModels();
     loadCustomModels();
@@ -2113,69 +2115,94 @@
   const SPEED_TEXT = { 1: 'Slowest', 2: 'Slow', 3: 'Medium', 4: 'Fast', 5: 'Fastest' };
   const QUALITY_TEXT = { 1: 'Basic', 2: 'Fair', 3: 'Good', 4: 'High', 5: 'Best' };
 
+  function buildModelCard(m, opts) {
+    opts = opts || {};
+    const hero = !!opts.hero;
+    const row = document.createElement(hero ? 'div' : 'button');
+    if (!hero) row.type = 'button';
+    row.className = 'tmodel-row' + (hero ? ' hero' : '');
+    if (hero) row.setAttribute('aria-current', 'true');
+    else {
+      row.setAttribute('role', 'option');
+      row.setAttribute('aria-selected', 'false');
+    }
+    row.dataset.id = m.id;
+    const info = document.createElement('span');
+    info.className = 'tmodel-info';
+    const top = document.createElement('span');
+    top.className = 'tmodel-top';
+    if (opts.rank != null) {
+      const rank = document.createElement('span');
+      rank.className = 'tmodel-rank';
+      rank.textContent = '#' + opts.rank;
+      rank.title = 'Ranked by quality, then speed, then local resource use';
+      top.appendChild(rank);
+    }
+    const name = document.createElement('span');
+    name.className = 'tmodel-name';
+    name.textContent = m.label || m.model || m.id;
+    name.title = m.model || m.id;
+    top.appendChild(name);
+    if (m.mode) {
+      const mode = document.createElement('span');
+      mode.className = 'tmodel-mode';
+      mode.textContent = m.mode;
+      top.appendChild(mode);
+    }
+    info.appendChild(top);
+    const note = document.createElement('span');
+    note.className = 'tmodel-note';
+    note.textContent = m.note || '';
+    info.appendChild(note);
+    if (m.quality || m.speed || m.resource) {
+      const meters = document.createElement('span');
+      meters.className = 'tmodel-meters';
+      meters.appendChild(modelMeter('Quality', m.quality, 'qual', 'Translation quality estimate: ' + (QUALITY_TEXT[m.quality] || m.quality)));
+      meters.appendChild(modelMeter('Speed', m.speed, 'speed', 'Translation speed estimate: ' + (SPEED_TEXT[m.speed] || m.speed)));
+      meters.appendChild(modelMeter('RAM', m.resource, 'res', 'Local resource use (RAM/VRAM): ' + (METER_TEXT[m.resource] || m.resource) + ' — green is lighter, red is heavier'));
+      info.appendChild(meters);
+    }
+    const state = document.createElement('span');
+    state.className = 'tmodel-state';
+    state.textContent = hero ? 'Active' : 'Use';
+    row.appendChild(info);
+    row.appendChild(state);
+    if (!hero && opts.onSelect) row.addEventListener('click', opts.onSelect);
+    return row;
+  }
+
   function renderReadyModels(data) {
     const list = $('cList');
+    const cur = $('cCurrent');
     if (!list) return;
     const models = Array.isArray(data && data.models) ? data.models : [];
-    if (!models.length) {
+    const active = data.active || '';
+    const activeModel = models.find((m) => m.id === active) || null;
+    if (cur) {
+      cur.replaceChildren();
+      if (activeModel) {
+        cur.appendChild(buildModelCard(activeModel, { hero: true }));
+      } else {
+        const d = document.createElement('div');
+        d.className = 'tmodel-current-empty';
+        d.textContent = data.active_label ? 'Active provider: ' + data.active_label : 'No active local translation model';
+        cur.appendChild(d);
+      }
+    }
+    const others = models.filter((m) => !activeModel || m.id !== activeModel.id);
+    if (!others.length) {
       const empty = document.createElement('div');
       empty.className = 'tmodel-empty';
-      empty.textContent = 'No ready translation models found on this machine.';
+      empty.textContent = models.length
+        ? 'No other translation models installed on this machine.'
+        : 'No ready translation models found on this machine.';
       list.replaceChildren(empty);
       return;
     }
-    const active = data.active || '';
     const frag = document.createDocumentFragment();
-    // Keep the API rank (#1..#N by quality/speed/RAM) but pin the active model at the top so it is visible without scrolling.
-    const ranked = models.map((m, i) => ({ m: m, rank: i + 1 }));
-    ranked.sort((a, b) => Number(b.m.id === active) - Number(a.m.id === active));
-    ranked.forEach((entry) => {
-      const m = entry.m;
-      const row = document.createElement('button');
-      row.type = 'button';
-      const isActive = m.id === active;
-      row.className = 'tmodel-row' + (isActive ? ' active' : '');
-      row.setAttribute('role', 'option');
-      row.setAttribute('aria-selected', isActive ? 'true' : 'false');
-      row.dataset.id = m.id;
-      const info = document.createElement('span');
-      info.className = 'tmodel-info';
-      const top = document.createElement('span');
-      top.className = 'tmodel-top';
-      const rank = document.createElement('span');
-      rank.className = 'tmodel-rank';
-      rank.textContent = '#' + entry.rank;
-      rank.title = 'Ranked by quality, then speed, then local resource use';
-      const name = document.createElement('span');
-      name.className = 'tmodel-name';
-      name.textContent = m.label || m.model || m.id;
-      name.title = m.model || m.id;
-      top.appendChild(rank); top.appendChild(name);
-      if (m.mode) {
-        const mode = document.createElement('span');
-        mode.className = 'tmodel-mode';
-        mode.textContent = m.mode;
-        top.appendChild(mode);
-      }
-      info.appendChild(top);
-      const note = document.createElement('span');
-      note.className = 'tmodel-note';
-      note.textContent = m.note || '';
-      info.appendChild(note);
-      if (m.quality || m.speed || m.resource) {
-        const meters = document.createElement('span');
-        meters.className = 'tmodel-meters';
-        meters.appendChild(modelMeter('Quality', m.quality, 'qual', 'Translation quality estimate: ' + (QUALITY_TEXT[m.quality] || m.quality)));
-        meters.appendChild(modelMeter('Speed', m.speed, 'speed', 'Translation speed estimate: ' + (SPEED_TEXT[m.speed] || m.speed)));
-        meters.appendChild(modelMeter('RAM', m.resource, 'res', 'Local resource use (RAM/VRAM): ' + (METER_TEXT[m.resource] || m.resource) + ' — green is lighter, red is heavier'));
-        info.appendChild(meters);
-      }
-      const state = document.createElement('span');
-      state.className = 'tmodel-state';
-      state.textContent = isActive ? 'Active' : 'Use';
-      row.appendChild(info); row.appendChild(state);
-      if (!isActive) row.addEventListener('click', () => selectTranslationModel(m.id, m.label || m.model || m.id));
-      frag.appendChild(row);
+    others.forEach((m, idx) => {
+      const label = m.label || m.model || m.id;
+      frag.appendChild(buildModelCard(m, { rank: idx + 1, onSelect: () => selectTranslationModel(m.id, label) }));
     });
     list.replaceChildren(frag);
   }
@@ -2196,8 +2223,6 @@
       try { data = await res.json(); } catch (e) {}
       if (!res.ok || !data) throw new Error((data && data.error) || ('HTTP ' + res.status));
       renderReadyModels(data);
-      const active = $('customActive');
-      if (active) active.textContent = data.active_label ? 'Active: ' + data.active_label + '.' : '';
       return data;
     } catch (e) {
       const err = document.createElement('div');
@@ -2266,6 +2291,14 @@
     optTo.addEventListener('change', onTargetChanged);
     modelDownloadBtn.addEventListener('click', downloadMissingModel);
     modelsBtn.addEventListener('click', openModelsModal);
+    const cMeterInfo = $('cMeterInfo'), cMeterHint = $('cMeterHint');
+    if (cMeterInfo && cMeterHint) {
+      cMeterInfo.addEventListener('click', () => {
+        cMeterHint.hidden = !cMeterHint.hidden;
+        cMeterInfo.classList.toggle('on', !cMeterHint.hidden);
+        cMeterInfo.setAttribute('aria-expanded', cMeterHint.hidden ? 'false' : 'true');
+      });
+    }
     modelsClose.addEventListener('click', closeModelsModal);
     modelsModal.addEventListener('click', (e) => { if (e.target === modelsModal) closeModelsModal(); });
     modelFileIn.addEventListener('change', (e) => {
@@ -2351,7 +2384,12 @@
     });
     document.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape' && e.key !== 'Esc') return;
-      if (modelsModal && !modelsModal.hidden) { closeModelsModal(); return; }
+      if (modelsModal && !modelsModal.hidden) {
+        const hint = $('cMeterHint');
+        if (hint && !hint.hidden) { hint.hidden = true; const bi = $('cMeterInfo'); if (bi) { bi.classList.remove('on'); bi.setAttribute('aria-expanded', 'false'); } return; }
+        closeModelsModal();
+        return;
+      }
       if (infoOpen) setInfoOpen(false);
       if (fauxFsEl) { e.preventDefault(); exitFauxFullscreen(); return; }
       // Exit native fullscreen explicitly as well: some browsers/environments deliver Esc to the page
