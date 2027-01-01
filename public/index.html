@@ -118,8 +118,7 @@
           <span class="pane-title">TRANSLATION &amp; STYLE</span>
           <div class="pane-head-actions">
             <label class="chk chk-inline"><input id="optTranslate" type="checkbox" checked><span>Auto-translate</span></label>
-            <button id="customBtn" class="btn ghost tiny" type="button" title="Choose the translation model (ready models on this machine)">Translation model</button>
-            <button id="modelsBtn" class="btn ghost tiny" type="button" title="Manage language models: enable, disable, upload or delete">Models</button>
+            <button id="modelsBtn" class="btn ghost tiny" type="button" title="Models: pick the translation model and manage speech recognition models">Models</button>
             <button id="resetSubPosBtn" class="icon-btn" type="button" title="Reset subtitle position" aria-label="Reset subtitle position">↺</button>
           </div>
         </div>
@@ -191,35 +190,31 @@
   <div id="modelsModal" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="modelsTitle">
     <div class="modal-card">
       <div class="modal-head">
-        <h2 id="modelsTitle">Language Models</h2>
-        <button id="modelsClose" class="icon-btn" type="button" aria-label="Close model manager">✕</button>
+        <h2 id="modelsTitle">Models</h2>
+        <button id="modelsClose" class="icon-btn" type="button" aria-label="Close models">✕</button>
       </div>
-      <p class="modal-note">Enable or disable models instantly without restarting · pick a local model file supporting <b>.tzf</b> or <b>.tzf.gz</b> (files are saved in <code>public/models/</code>)</p>
-      <div class="modal-upload">
-        <label class="filebtn modal-upload-btn">Choose local model file (.tzf / .tzf.gz)<input id="modelFileIn" type="file" accept=".tzf,.tzf.gz,.gz" hidden></label>
-        <span id="modelsMsg" class="models-msg" hidden></span>
-      </div>
-      <div id="modelsList" class="models-list"></div>
-      <p class="modal-foot">Disabled models are not loaded at startup — you can re-enable them anytime. Memory used by a model disabled while running is released after a restart.</p>
-    </div>
-  </div>
-
-  <div id="customModal" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="customTitle">
-    <div class="modal-card">
-      <div class="modal-head">
-        <h2 id="customTitle">Translation model</h2>
-        <button id="customClose" class="icon-btn" type="button" aria-label="Close translation model picker">✕</button>
-      </div>
-      <p class="modal-note"><span id="customActive"></span> Click a model installed on this machine to use it immediately.</p>
-      <div id="cList" class="tmodel-list" role="listbox" aria-label="Ready translation models"></div>
-      <p id="cMsg" class="models-msg" role="status" hidden></p>
-      <p class="modal-foot">Only models already available locally are listed. Your choice is saved on this machine and restored after restarts.</p>
+      <section class="msection" aria-label="Translation model">
+        <h3 class="msection-title">Translation model</h3>
+        <p class="modal-note"><span id="customActive"></span> Click a model installed on this machine to use it immediately.</p>
+        <div id="cList" class="tmodel-list" role="listbox" aria-label="Ready translation models"></div>
+        <p id="cMsg" class="models-msg" role="status" hidden></p>
+      </section>
+      <section class="msection" aria-label="Speech recognition models">
+        <h3 class="msection-title">Speech recognition models</h3>
+        <p class="modal-note">Enable or disable models instantly without restarting · pick a local model file supporting <b>.tzf</b> or <b>.tzf.gz</b> (files are saved in <code>public/models/</code>)</p>
+        <div class="modal-upload">
+          <label class="filebtn modal-upload-btn">Choose local model file (.tzf / .tzf.gz)<input id="modelFileIn" type="file" accept=".tzf,.tzf.gz,.gz" hidden></label>
+          <span id="modelsMsg" class="models-msg" hidden></span>
+        </div>
+        <div id="modelsList" class="models-list"></div>
+      </section>
+      <p class="modal-foot">Translation model choice and speech models already available locally are saved on this machine and restored after restarts. Disabled speech models are not loaded at startup — you can re-enable them anytime; memory used by a model disabled while running is released after a restart.</p>
     </div>
   </div>
 
   <footer>
     Speech recognition by <a href="https://github.com/dkaraush/tinyasr" target="_blank" rel="noopener">tinyasr</a> (Apache-2.0) ·
-    translations via local NLLB-200 NMT or local LLM (see <b>Translation model</b>) · best on desktop Chrome / Edge
+    translations via local NLLB-200 NMT or local LLM (see <b>Models</b>) · best on desktop Chrome / Edge
   </footer>
 </main>
 
