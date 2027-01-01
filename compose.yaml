@@ -36,6 +36,7 @@ services:
       # - TINYASR_BEAM=4
       # - VS_LIVE_MAX_OPEN=8       # max seconds a live open sentence grows before cutting at a word pause (0 disables)
       # - VS_VOD_AUDIO_FILTER=highpass=f=120,lowpass=f=5500   # default VOD audio filter; use "none" to disable
+      # All of the values below are defaults: the UI's Custom panel overrides them at runtime (no restart).
       # Translation provider: local NLLB-200 NMT service (the `nmt` service above) — fast, deterministic, all-local
       - VS_TRANSLATOR=nmt
       - VS_NMT_URL=http://nmt:8765/translate
@@ -50,4 +51,8 @@ services:
       # - VS_TRANSLATOR=gemini            # Gemini API: also set GEMINI_API_KEY and optionally VS_GEMINI_MODEL
     volumes:
       - ./public:/app/public:rw  # edit UI files live + upload/delete models from the web UI (public/models)
+      - vs-echo-data:/app/data              # persisted Custom settings (data/settings.json)
     restart: unless-stopped
+
+volumes:
+  vs-echo-data:
