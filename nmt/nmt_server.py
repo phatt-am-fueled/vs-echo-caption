@@ -133,6 +133,17 @@ class ModelManager:
         with self._meta_lock:
             return self._current
 
+    def info(self):
+        with self._meta_lock:
+            out = []
+            for name in sorted(self._dirs.keys()):
+                try:
+                    sz = os.path.getsize(os.path.join(self._dirs[name], "model.bin"))
+                except OSError:
+                    sz = 0
+                out.append({"name": name, "size_mb": int(sz / 1_048_576)})
+            return out
+
     def get(self, name=None):
         name = name or self.default
         with self._meta_lock:
@@ -182,7 +193,7 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("", "/health"):
             return self._send(200, {"ok": True, "model": mgr.current() or mgr.default, "loaded": mgr.loaded()})
         if path == "/models":
-            return self._send(200, {"models": mgr.names(), "default": mgr.default, "loaded": mgr.loaded()})
+            return self._send(200, {"models": mgr.names(), "default": mgr.default, "loaded": mgr.loaded(), "info": mgr.info()})
         self._send(404, {"error": "not found"})
 
     def do_POST(self):
