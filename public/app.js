@@ -2266,15 +2266,26 @@
     note.className = 'tmodel-note';
     note.textContent = m.note || '';
     info.appendChild(note);
-    if (m.benchmark) {
-      info.appendChild(buildBenchmarkStrip(m.benchmark));
-    } else if (m.quality || m.speed || m.resource) {
-      const meters = document.createElement('span');
-      meters.className = 'tmodel-meters';
-      meters.appendChild(modelMeter('Quality', m.quality, 'qual', 'Estimated translation quality: ' + (QUALITY_TEXT[m.quality] || m.quality)));
-      meters.appendChild(modelMeter('Speed', m.speed, 'speed', 'Estimated translation speed: ' + (SPEED_TEXT[m.speed] || m.speed)));
-      meters.appendChild(modelMeter('RAM', m.resource, 'res', 'Local resource use (RAM/VRAM): ' + (METER_TEXT[m.resource] || m.resource) + ' — green is lighter, red is heavier'));
-      info.appendChild(meters);
+    const hasBench = !!m.benchmark;
+    if (hasBench || m.quality || m.speed || m.resource) {
+      const stats = document.createElement('span');
+      stats.className = 'tmodel-stats';
+      if (hasBench) stats.appendChild(buildBenchmarkStrip(m.benchmark));
+      if (m.quality || m.speed || m.resource) {
+        const meters = document.createElement('span');
+        meters.className = 'tmodel-meters';
+        const qTitle = hasBench
+          ? 'Quality level from the measured ja→th benchmark: ' + (QUALITY_TEXT[m.quality] || m.quality)
+          : 'Estimated translation quality: ' + (QUALITY_TEXT[m.quality] || m.quality);
+        const sTitle = hasBench
+          ? 'Speed level from the measured median latency: ' + (SPEED_TEXT[m.speed] || m.speed)
+          : 'Estimated translation speed: ' + (SPEED_TEXT[m.speed] || m.speed);
+        meters.appendChild(modelMeter('Quality', m.quality, 'qual', qTitle));
+        meters.appendChild(modelMeter('Speed', m.speed, 'speed', sTitle));
+        meters.appendChild(modelMeter('RAM', m.resource, 'res', 'Local resource use (RAM/VRAM): ' + (METER_TEXT[m.resource] || m.resource) + ' — green is lighter, red is heavier'));
+        stats.appendChild(meters);
+      }
+      info.appendChild(stats);
     }
     const state = document.createElement('span');
     state.className = 'tmodel-state';
