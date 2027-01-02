@@ -1523,7 +1523,8 @@ struct ReadyModel {
     model: String,
     label: String,
     note: String,
-    /// 1..=5 estimates so the picker can rank models by quality, speed and local resource use.
+    /// 1..=5 tiers used to rank models: measured benchmark tiers when the model has been tested,
+    /// otherwise estimates from model type and size.
     quality: u8,
     speed: u8,
     resource: u8,
@@ -1601,6 +1602,13 @@ fn benchmark_for(provider: &str, model: &str) -> Option<BenchmarkInfo> {
 
 /// Map a measured benchmark onto the picker's 1..=5 ranking tiers so tested models rank by real
 /// results instead of parameter-size guesses.
+fn effective_tiers(quality: u8, speed: u8, benchmark: Option<&BenchmarkInfo>) -> (u8, u8) {
+    match benchmark {
+        Some(b) => benchmark_tiers(b),
+        None => (quality, speed),
+    }
+}
+
 fn benchmark_tiers(b: &BenchmarkInfo) -> (u8, u8) {
     let quality = if b.chrf >= 35.0 {
         5
@@ -1864,6 +1872,8 @@ async fn ready_translation_models(http: &reqwest::Client, nmt_url: &str) -> Vec<
                         note.push_str(" · default");
                     }
                     let (quality, speed, resource, mode) = nmt_metrics(&name);
+                    let benchmark = benchmark_for("nmt", &name);
+                    let (quality, speed) = effective_tiers(quality, speed, benchmark.as_ref());
                     out.push(ReadyModel {
                         id: format!("nmt:{name}"),
                         provider: "nmt".to_string(),
@@ -1873,7 +1883,7 @@ async fn ready_translation_models(http: &reqwest::Client, nmt_url: &str) -> Vec<
                         speed,
                         resource,
                         mode: mode.to_string(),
-                        benchmark: benchmark_for("nmt", &name),
+                        benchmark,
                         model: name,
                         url: nmt_url_clean.clone(),
                         reasoning_effort: None,
@@ -1896,6 +1906,8 @@ async fn ready_translation_models(http: &reqwest::Client, nmt_url: &str) -> Vec<
             // Thinking models (Qwen3.x on Ollama) need reasoning_effort=none for fast subtitle translation.
             let effort = if low.contains("qwen3") { Some("none".to_string()) } else { None };
             let (quality, speed, resource, mode) = ollama_metrics(&name, size);
+            let benchmark = benchmark_for("local", &name);
+            let (quality, speed) = effective_tiers(quality, speed, benchmark.as_ref());
             out.push(ReadyModel {
                 id: format!("ollama:{name}"),
                 provider: "local".to_string(),
@@ -1905,7 +1917,7 @@ async fn ready_translation_models(http: &reqwest::Client, nmt_url: &str) -> Vec<
                 speed,
                 resource,
                 mode: mode.to_string(),
-                benchmark: benchmark_for("local", &name),
+                benchmark,
                 model: name,
                 url: format!("{base}/v1"),
                 reasoning_effort: effort,
@@ -1914,22 +1926,12 @@ async fn ready_translation_models(http: &reqwest::Client, nmt_url: &str) -> Vec<
         }
     }
     // Best quality first, then fastest, then least local resource use — the list reads as ranked modes.
-    // Tested models use their measured benchmark tiers; untested models keep the size-based estimates.
-    let rank_key = |m: &ReadyModel| -> (u8, u8, u8) {
-        match m.benchmark {
-            Some(b) => {
-                let (q, s) = benchmark_tiers(&b);
-                (q, s, m.resource)
-            }
-            None => (m.quality, m.speed, m.resource),
-        }
-    };
+    // Tested models already carry benchmark-derived quality/speed tiers from effective_tiers().
     out.sort_by(|a, b| {
-        let (qa, sa, ra) = rank_key(a);
-        let (qb, sb, rb) = rank_key(b);
-        qb.cmp(&qa)
-            .then(sb.cmp(&sa))
-            .then(ra.cmp(&rb))
+        b.quality
+            .cmp(&a.quality)
+            .then(b.speed.cmp(&a.speed))
+            .then(a.resource.cmp(&b.resource))
             .then(a.label.cmp(&b.label))
     });
     out
@@ -4000,5 +4002,8 @@ mod tests {
         let v = serde_json::to_value(plamo).unwrap();
         assert_eq!(v["pair"], "ja→th");
         assert!((v["chrf"].as_f64().unwrap() - 35.89).abs() < 0.01);
+        // Benchmarked models replace the size-based quality/speed tiers with measured ones.
+        assert_eq!(effective_tiers(3, 5, Some(&plamo)), (5, 3));
+        assert_eq!(effective_tiers(4, 2, None), (4, 2));
     }
 }
